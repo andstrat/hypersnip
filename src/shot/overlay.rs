@@ -8,6 +8,11 @@
 use std::sync::Arc;
 
 use gpui_kit::*;
+
+use super::annotate::Annot;
+use super::finish::Source;
+use crate::annot::model::Tool;
+use crate::snip::geom::Monitor;
 use crate::rect::Rect;
 use crate::snip::geom::{self, Pt};
 use crate::snip::model::{self, Outcome};
@@ -78,6 +83,24 @@ impl OverlayView {
         });
     }
 
+    /// The wheel zooms the snip, around the pointer (with Ctrl or without: nothing else here uses the wheel).
+    fn wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        // One notch comes as many small events (the toolkit's smooth scrolling), so the distance counts, not the events: the lines
+        // Windows scrolls a notch, at 20 px each.
+        let y = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+        if y != 0.0 && self.annotating(cx) {
+            let at = self.to_screen_f(ev.position, cx);
+            super::annot_zoom((y / (wheel_lines() * 20.0)).clamp(-2.0, 2.0), Some(at), cx);
+        }
+    }
+
+    fn pan(&mut self, kind: Ptr, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.annotating(cx) {
+            let at = self.to_screen_f(pos, cx);
+            super::annot_pan(kind, at, cx);
+        }
+    }
+
     fn pressed(&mut self, pos: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
         if self.annotating(cx) {
             let p = self.to_screen_f(pos, cx);
@@ -134,6 +157,7 @@ fn accent(cx: &App) -> Hsla {
 impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
+        let zoom = self.state.read(cx).annot.as_ref().map_or(1.0, |a| a.zoom());
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         let accent_colour = accent(cx);
         let (m, target, limit, mode, dragging, annotating, layer, handles) = {
@@ -141,7 +165,19 @@ impl Render for OverlayView {
             let m = st.model.monitors()[self.ix];
             match st.annot.as_ref() {
                 // (annotating: the snip's rectangle is the clear one, with its handles, and the annotations over it)
-                Some(a) => (m, Some(a.doc.sel), st.model.limit(), st.model.mode(), false, true, Some(annotate::layer(a, m, w, h, accent_colour)), annotate::sel_handles(&a.doc, m, accent_colour)),
+                Some(a) => {
+                    let base = annotate::View::of(&m);
+                    let sel = a.doc.sel_f();
+                    let (x, y) = base.back((0.0, 0.0));
+                    let at = |p: (f32, f32)| point(px((p.0 - x) / base.scale), px((p.1 - y) / base.scale));
+                    let (from, to) = (at((sel.l, sel.t)), at((sel.r, sel.b)));
+                    let clip = Bounds::new(from, gpui_kit::size(to.x - from.x, to.y - from.y));
+                    let zoomed = a.zoom() > 1.0;
+                    let mut layers = vec![annotate::layer(a, a.view(&m), clip, w, h, accent_colour, zoomed.then_some(st.sources.as_slice()))];
+                    layers.extend(self.pointer.and_then(|p| loupe(a, &m, p, (w, h), &st.sources, accent_colour)));
+                    let handles = if zoomed { Vec::new() } else { annotate::sel_handles(&a.doc, m, accent_colour) };
+                    (m, Some(a.doc.sel), st.model.limit(), st.model.mode(), false, true, Some(layers), handles)
+                }
                 None => (m, st.model.highlight(), st.model.limit(), st.model.mode(), st.model.dragging(), false, None, Vec::new()),
             }
         };
@@ -170,7 +206,11 @@ impl Render for OverlayView {
         }
         if let Some(r) = target {
             // the label goes to the overlay that holds its corner
-            let text = plan::size_text(r.width(), r.height());
+            let mut text = plan::size_text(r.width(), r.height());
+            if zoom > 1.0 {
+                // (first: the tool bar may lie over the label's end)
+                text = format!("{:.0} % · {text}", zoom * 100.0);
+            }
             let lw = (plan::label_width(text.chars().count()) * m.scale).round() as i32;
             let lh = (plan::LABEL_H * m.scale).round() as i32;
             let at = model::label_place(r, (lw, lh), &limit);
@@ -194,8 +234,10 @@ impl Render for OverlayView {
                 );
             }
         }
-        if let Some(layer) = layer {
-            root = root.child(layer).children(handles);
+        if let Some(mut layers) = layer {
+            // (the loupe goes over the handles)
+            let snip = layers.remove(0);
+            root = root.child(snip).children(handles).children(layers);
         }
         if let Some(at) = self.pointer {
             root = root.children(cross_at(at));
@@ -212,11 +254,63 @@ impl Render for OverlayView {
                     this.pressed(ev.position, ev.modifiers.shift, cx);
                 }),
             )
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.wheel(ev, cx)))
+            .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev: &MouseDownEvent, _, cx| this.pan(Ptr::Down, ev.position, cx)))
+            .on_mouse_up(MouseButton::Middle, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.pan(Ptr::Up, ev.position, cx)))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.pan(Ptr::Up, ev.position, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| this.cancelled(cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.released(ev.position, ev.modifiers.shift, cx)))
             // (a drag is delivered to the window it began in, also when the button comes up beyond its edge)
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.released(ev.position, ev.modifiers.shift, cx)))
     }
+}
+
+/// The lines one notch of the wheel scrolls (Settings › Mouse); 3, Windows' own default, when it cannot be said or is "a page".
+fn wheel_lines() -> f32 {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut lines = 3u32;
+    let read = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some((&raw mut lines).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    if read.is_ok() && (1..=100).contains(&lines) { lines as f32 } else { 3.0 }
+}
+
+/// The loupe of the cut-out tool: the picture around the pointer, much closer, in a box beside it. It helps to put the area's edges on
+/// the right pixels; it is never in the file. Its side follows the three sizes.
+fn loupe(a: &Annot, m: &Monitor, at: Point<Pixels>, window: (f32, f32), sources: &[Source], accent: Hsla) -> Option<Div> {
+    const SIDES: [f32; 3] = [140.0, 200.0, 280.0];
+    const CLOSER: f32 = 4.0;
+    const AWAY: f32 = 28.0;
+    if a.doc.tool != Tool::Area || a.gesture.moving_piece(&a.doc) {
+        return None;
+    }
+    let (x, y) = (f32::from(at.x), f32::from(at.y));
+    let screen = annotate::View::of(m).back((x, y));
+    if !a.doc.sel_f().contains(screen) {
+        return None;
+    }
+    let side = SIDES[a.doc.size.min(2)];
+    // below and right of the pointer, else the next corner with room that the tool bar does not cover (the bar is a window of its
+    // own and lies over this one)
+    let base = annotate::View::of(m);
+    let bar = plan::annot_bar_rect(&a.doc.sel, m);
+    let (bl, bt) = ((bar.left as f32 - base.left) / base.scale, (bar.top as f32 - base.top) / base.scale);
+    let (br, bb) = ((bar.right as f32 - base.left) / base.scale, (bar.bottom as f32 - base.top) / base.scale);
+    let (right, left, below, above) = (x + AWAY, x - AWAY - side, y + AWAY, y - AWAY - side);
+    let free = |&(l, t): &(f32, f32)| l >= 0.0 && t >= 0.0 && l + side <= window.0 && t + side <= window.1 && (l + side <= bl || l >= br || t + side <= bt || t >= bb);
+    let (l, t) = [(right, below), (right, above), (left, below), (left, above)].into_iter().find(free).unwrap_or((right, above));
+    let clip = Bounds::new(point(px(l), px(t)), gpui_kit::size(px(side), px(side)));
+    let view = a.view(m).closer(CLOSER, a.to_doc(screen), (l + side / 2.0, t + side / 2.0));
+    let line = |left: f32, top: f32, w: f32, h: f32| div().absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).bg(accent);
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .child(div().absolute().left(px(l)).top(px(t)).w(px(side)).h(px(side)).bg(black()))
+            .child(annotate::layer(a, view, clip, window.0, window.1, accent, Some(sources)))
+            .child(line(l, t + side / 2.0, side, 1.0))
+            .child(line(l + side / 2.0, t, 1.0, side))
+            .child(div().absolute().left(px(l)).top(px(t)).w(px(side)).h(px(side)).border_2().border_color(accent)),
+    )
 }
 
 /// Half the length of the drawn cross's arms, window px.

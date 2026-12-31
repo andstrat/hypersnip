@@ -665,6 +665,7 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
             full_screen(cx);
         }
         Step::Take(region) => take(region, cx),
+        Step::Zoom(at, n) => annot_zoom(f32::from(n), Some((at.0 as f32, at.1 as f32)), cx),
         Step::Select(region) => select(region, cx),
         Step::Cancel => cancel(cx),
         Step::Wait => {}
@@ -805,8 +806,43 @@ pub(crate) enum Ptr {
 pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App) {
     use crate::annot::gesture::Done;
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let mut view_only = false;
     let done = state.update(cx, |s, cx| {
         let a = s.annot.as_mut()?;
+        let shift = shift && a.stepped != Some((p.0.round() as i32, p.1.round() as i32));
+        // Zoomed in, the pointer is a screen point and everything below works in picture points. A press outside the snip is
+        // nothing; a drag stops at its edge.
+        let mut p = p;
+        a.doc.zoom = a.zoom();
+        if a.zoom() > 1.0 {
+            let sel = a.doc.sel_f();
+            if kind == Ptr::Down && !sel.contains(p) {
+                // (a press ends the typing wherever it is)
+                a.doc.finish_edit();
+                view_only = true;
+                cx.notify();
+                return None;
+            }
+            p = (p.0.clamp(sel.l, sel.r), p.1.clamp(sel.t, sel.b));
+            match kind {
+                // (with the select tool, a drag over nothing moves the view)
+                Ptr::Down if a.doc.tool == Tool::Select && a.doc.top_hit(a.to_doc(p)).is_none() && !a.doc.grip_at(a.to_doc(p)) => {
+                    a.doc.finish_edit();
+                    view_only = true;
+                    a.doc.selected = None;
+                    a.pan_begin(p);
+                    cx.notify();
+                    return None;
+                }
+                Ptr::Move if a.pan_to(p) => {
+                    cx.notify();
+                    return None;
+                }
+                Ptr::Up if a.pan_end() => return None,
+                _ => {}
+            }
+            p = a.to_doc(p);
+        }
         let r = match kind {
             Ptr::Down => {
                 if a.doc.tool == Tool::Eraser {
@@ -821,6 +857,11 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
                 }
                 a.lift(&s.sources, p);
                 a.gesture.moved(&mut a.doc, p, shift);
+                // (a magnifying glass shows what is under it while it is dragged)
+                let glass = |i: &Item| matches!(i.kind, crate::annot::model::Kind::Lens { .. });
+                if a.doc.draft.as_ref().is_some_and(glass) || a.doc.selected.and_then(|id| a.doc.item(id)).is_some_and(glass) {
+                    a.refresh_patches(&s.sources);
+                }
                 Done::Nothing
             }
             Ptr::Up => {
@@ -831,6 +872,11 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
         cx.notify();
         Some(r)
     });
+    drop_retired(&state, cx);
+    // (nothing was drawn, but the keys must hear that the typing ended)
+    if view_only {
+        return annot_after(cx);
+    }
     let Some(done) = done else { return };
     if let Done::Pick(at) = done {
         let picked = state.read(cx).pixel_at((at.0.round() as i32, at.1.round() as i32));
@@ -849,6 +895,53 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
     }
 }
 
+/// Lets go of the preview pictures that were replaced (their textures would stay until the overlay goes).
+fn drop_retired(state: &Entity<State>, cx: &mut App) {
+    let retired = state.update(cx, |s, _| s.annot.as_mut().map(Annot::take_retired).unwrap_or_default());
+    for image in retired {
+        cx.drop_image(image, None);
+    }
+}
+
+/// The wheel over the snip, or Ctrl+Plus / Minus / 0 (`steps`: notches, maybe a fraction of one; 0 is back to normal). `at`: the
+/// screen point that stays put.
+pub(crate) fn annot_zoom(steps: f32, at: Option<(f32, f32)>, cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    state.update(cx, |s, cx| {
+        let Some(a) = s.annot.as_mut() else { return };
+        // (not in the middle of a drag: the points of it are already in the picture)
+        if a.gesture.active() || at.is_some_and(|p| !a.doc.sel_f().contains(p)) {
+            return;
+        }
+        if steps == 0.0 {
+            a.zoom_reset();
+        } else {
+            a.zoom_by(1.25f32.powf(steps), at);
+        }
+        a.doc.zoom = a.zoom();
+        cx.notify();
+    });
+}
+
+/// The middle button drags the zoomed view.
+pub(crate) fn annot_pan(kind: Ptr, p: (f32, f32), cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    state.update(cx, |s, cx| {
+        let Some(a) = s.annot.as_mut() else { return };
+        match kind {
+            Ptr::Down if !a.gesture.active() => a.pan_begin(p),
+            Ptr::Down => {}
+            Ptr::Move => {
+                a.pan_to(p);
+            }
+            Ptr::Up => {
+                a.pan_end();
+            }
+        }
+        cx.notify();
+    });
+}
+
 /// After a change that is over: the typing mode of the key hook follows the text being typed, and the censors' previews are made.
 fn annot_after(cx: &mut App) {
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
@@ -864,6 +957,7 @@ fn annot_after(cx: &mut App) {
     if let (Some(typing), Some(k)) = (typing, cx.try_global::<Session>().and_then(|s| s._keys.as_ref())) {
         k.set_typing(typing);
     }
+    drop_retired(&state, cx);
 }
 
 /// One key of the session, from the hook.
@@ -899,6 +993,7 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
         Command::Copy => return finish_annot(Finish::CopyOnly, cx),
         Command::Save => return finish_annot(Finish::Save, cx),
         Command::Default => return finish_annot(Finish::Default, cx),
+        Command::Zoom(steps) => return annot_zoom(f32::from(steps), None, cx),
         _ => {}
     }
     let mut cancel_it = false;
@@ -950,7 +1045,16 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
                 a.doc.type_text("\n");
             }
             Command::FinishText => a.doc.finish_edit(),
-            Command::Copy | Command::Save | Command::Default => {}
+            // (the loupe first; else the item, but not during a drag: the pointer has it)
+            Command::Nudge(dx, dy) => {
+                if let Some(to) = crate::win::pointer::position().and_then(|at| a.aim(at, (dx, dy))) {
+                    // (after this update: moving the pointer sends the overlay a mouse move at once)
+                    cx.defer(move |_| crate::win::pointer::move_to(to));
+                } else if !a.gesture.active() {
+                    a.nudge(&s.sources, (dx as f32, dy as f32));
+                }
+            }
+            Command::Copy | Command::Save | Command::Default | Command::Zoom(_) => {}
         }
         cx.notify();
     });

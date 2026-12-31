@@ -26,6 +26,10 @@ pub enum Command {
     Cut,
     /// Ctrl+V: the piece last copied or cut.
     Paste,
+    /// The arrow keys: move the chosen area or item by this many pixels.
+    Nudge(i32, i32),
+    /// Ctrl+Plus / Ctrl+Minus: a step closer (1) or further (-1); Ctrl+0 (0): not zoomed.
+    Zoom(i8),
     Save,
     /// Enter: the snip's default action.
     Default,
@@ -48,6 +52,12 @@ pub const VK_DELETE: u32 = 0x2E;
 pub fn command(k: &KeyInput, typing: bool) -> Option<Command> {
     let letter = if (0x41..=0x5A).contains(&k.vk) { char::from_u32(k.vk) } else { None };
     if k.ctrl {
+        match k.vk {
+            0xBB | 0x6B => return Some(Command::Zoom(1)),
+            0xBD | 0x6D => return Some(Command::Zoom(-1)),
+            0x30 | 0x60 => return Some(Command::Zoom(0)),
+            _ => {}
+        }
         return match letter {
             Some('Z') if k.shift => Some(Command::Redo),
             Some('Z') => Some(Command::Undo),
@@ -72,7 +82,12 @@ pub fn command(k: &KeyInput, typing: bool) -> Option<Command> {
             _ => None,
         };
     }
+    let step = if k.shift { 10 } else { 1 };
     match k.vk {
+        0x25 => Some(Command::Nudge(-step, 0)),
+        0x26 => Some(Command::Nudge(0, -step)),
+        0x27 => Some(Command::Nudge(step, 0)),
+        0x28 => Some(Command::Nudge(0, step)),
         VK_DELETE | VK_BACK => Some(Command::Delete),
         _ => letter.and_then(Tool::of_letter).map(Command::Tool),
     }
@@ -94,7 +109,7 @@ mod tests {
         for (vk, tool) in [(0x41, Tool::Arrow), (0x4C, Tool::Line), (0x52, Tool::Rect), (0x4F, Tool::Ellipse), (0x54, Tool::Text), (0x50, Tool::Pencil), (0x4D, Tool::Marker)] {
             assert_eq!(command(&key(vk), false), Some(Command::Tool(tool)));
         }
-        for (vk, tool) in [(0x4E, Tool::Number), (0x42, Tool::Censor), (0x48, Tool::Spotlight), (0x43, Tool::Crop), (0x49, Tool::Picker), (0x53, Tool::Select), (0x58, Tool::Area), (0x45, Tool::Eraser)] {
+        for (vk, tool) in [(0x4E, Tool::Number), (0x42, Tool::Censor), (0x48, Tool::Spotlight), (0x43, Tool::Crop), (0x49, Tool::Picker), (0x53, Tool::Select), (0x58, Tool::Area), (0x45, Tool::Eraser), (0x47, Tool::Lens)] {
             assert_eq!(command(&key(vk), false), Some(Command::Tool(tool)));
         }
         assert_eq!(command(&key(0x51), false), None, "Q is nothing");
@@ -124,6 +139,16 @@ mod tests {
         assert_eq!(command(&ctrl(0x56, false), false), Some(Command::Paste));
         assert_eq!(command(&ctrl(0x56, false), true), None, "no pasting into a text");
         assert_eq!(command(&ctrl(0x57, false), false), None, "Ctrl+W is not ours");
+    }
+
+    #[test]
+    fn arrows_nudge_and_control_plus_minus_zoom() {
+        assert_eq!(command(&key(0x25), false), Some(Command::Nudge(-1, 0)));
+        assert_eq!(command(&KeyInput { vk: 0x28, shift: true, ..Default::default() }, false), Some(Command::Nudge(0, 10)));
+        assert_eq!(command(&key(0x25), true), None, "not while typing");
+        assert_eq!(command(&ctrl(0xBB, false), false), Some(Command::Zoom(1)));
+        assert_eq!(command(&ctrl(0x6D, false), false), Some(Command::Zoom(-1)));
+        assert_eq!(command(&ctrl(0x30, false), false), Some(Command::Zoom(0)));
     }
 
     #[test]

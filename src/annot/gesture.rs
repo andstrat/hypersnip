@@ -69,11 +69,13 @@ impl Gesture {
 
     pub fn press(&mut self, d: &mut Doc, p: PtF, shift: bool) {
         let _ = shift;
+        d.end_nudge();
         if d.editing.is_some() {
             d.finish_edit();
         }
         // the handles of the snip's rectangle come first, whatever the tool
-        if let Some(h) = d.sel_handle_at(p) {
+        // (no handles while zoomed in: they are not on the screen then)
+        if let Some(h) = d.sel_handle_at(p).filter(|_| d.zoom <= 1.0) {
             // (an area would no longer fit a resized snip)
             d.area = None;
             self.drag = Drag::ResizeSel { h, orig: d.sel, pushed: false };
@@ -84,7 +86,7 @@ impl Gesture {
         match d.tool {
             Tool::Select => {
                 if let Some(it) = d.selected.and_then(|id| d.item(id)).cloned() {
-                    let reach = 7.0 * d.unit;
+                    let reach = 7.0 * d.reach_unit();
                     if let Some((grip, _)) = it.grips().into_iter().find(|(_, q)| dist(*q, p) <= reach) {
                         self.drag = Drag::GripItem { id: it.id, grip, orig: it, pushed: false };
                         return;
@@ -97,7 +99,7 @@ impl Gesture {
                     self.drag = Drag::MoveItem { id, from: p, orig, pushed: false, was_selected };
                 } else {
                     d.selected = None;
-                    self.drag = if inside { Drag::MoveSel { from: p, orig: d.sel, pushed: false } } else { Drag::Idle };
+                    self.drag = if inside && d.zoom <= 1.0 { Drag::MoveSel { from: p, orig: d.sel, pushed: false } } else { Drag::Idle };
                 }
             }
             _ if !inside => self.drag = Drag::Idle,
@@ -132,6 +134,20 @@ impl Gesture {
                 d.draft = Some(d.new_item(Kind::Number { at: p, n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }));
                 self.drag = Drag::Draw { start: p };
             }
+            Tool::Lens => {
+                // a glass that is there is slid; anywhere else a new one is put down
+                match d.top_hit(p).and_then(|id| d.item(id)).filter(|i| matches!(i.kind, Kind::Lens { .. })).cloned() {
+                    Some(orig) => {
+                        d.selected = Some(orig.id);
+                        self.drag = Drag::MoveItem { id: orig.id, from: p, orig, pushed: false, was_selected: false };
+                    }
+                    None => {
+                        d.selected = None;
+                        d.draft = Some(d.new_item(Kind::Lens { at: p }));
+                        self.drag = Drag::Draw { start: p };
+                    }
+                }
+            }
             Tool::Picker => self.drag = Drag::Pick,
             Tool::Crop => {
                 d.crop_draft = Some(FRect::from_pts(p, p));
@@ -158,7 +174,7 @@ impl Gesture {
     /// The area a movement to `p` is about to lift: the overlay takes its pixels and calls [`Gesture::lift`] before [`Gesture::moved`].
     pub fn wants_lift(&self, d: &Doc, p: PtF) -> Option<FRect> {
         match self.drag {
-            Drag::Lift { from } if dist(p, from) >= CLICK_PX * d.unit => d.area,
+            Drag::Lift { from } if dist(p, from) >= CLICK_PX * d.reach_unit() => d.area,
             _ => None,
         }
     }
@@ -173,7 +189,7 @@ impl Gesture {
     }
 
     pub fn moved(&mut self, d: &mut Doc, p: PtF, shift: bool) {
-        let unit = d.unit;
+        let unit = d.reach_unit();
         match self.drag.clone() {
             Drag::Idle | Drag::Pick | Drag::Lift { .. } => {}
             Drag::Area { start } => {
@@ -197,6 +213,7 @@ impl Gesture {
                             v.push(p);
                         }
                     }
+                    Kind::Lens { at } => *at = p,
                     Kind::Number { at, arrow, .. } => {
                         let target = if shift { constrain_line(start, p) } else { p };
                         *arrow = if dist(*at, target) >= draft.width + CLICK_PX * unit { Some(target) } else { None };
@@ -217,15 +234,7 @@ impl Gesture {
                     d.push_undo();
                     self.drag = Drag::MoveItem { id, from, orig: orig.clone(), pushed: true, was_selected: false };
                 }
-                let delta = match &orig.kind {
-                    // a piece stays inside the snip (one larger than the snip moves freely)
-                    Kind::Piece { .. } => {
-                        let (b, sel) = (orig.bounds(), d.sel_f());
-                        let keep = |v: f32, lo: f32, hi: f32| if lo <= hi { v.clamp(lo, hi) } else { v };
-                        (keep(delta.0, sel.l - b.l, sel.r - b.r), keep(delta.1, sel.t - b.t, sel.b - b.b))
-                    }
-                    _ => delta,
-                };
+                let delta = d.keep_inside(&orig, delta);
                 d.replace_item(id, orig.moved(delta));
             }
             Drag::GripItem { id, grip, orig, pushed } => {
@@ -263,7 +272,7 @@ impl Gesture {
 
     pub fn released(&mut self, d: &mut Doc, p: PtF, shift: bool) -> Done {
         self.moved(d, p, shift);
-        let unit = d.unit;
+        let unit = d.reach_unit();
         let drag = std::mem::replace(&mut self.drag, Drag::Idle);
         match drag {
             Drag::Idle => Done::Nothing,
@@ -299,6 +308,16 @@ impl Gesture {
                 if pushed { Done::Changed } else { Done::Nothing }
             }
         }
+    }
+
+    /// Whether the area's rectangle is being dragged out.
+    pub fn choosing_area(&self) -> bool {
+        matches!(self.drag, Drag::Area { .. })
+    }
+
+    /// Whether a piece is being moved.
+    pub fn moving_piece(&self, d: &Doc) -> bool {
+        matches!(&self.drag, Drag::MoveItem { id, pushed: true, .. } if d.item(*id).is_some_and(|i| matches!(i.kind, Kind::Piece { .. })))
     }
 
     /// The button was let go somewhere that is not ours, or Escape came: whatever was being shaped is dropped.

@@ -4,10 +4,10 @@
 //!
 //! `point=X,Y` (the pointer moves there, virtual-screen pixels), `tab`, `full`, `take=L,T,R,B` (the region is taken as it is: no
 //! annotating), `select=L,T,R,B` (the region is chosen and the annotation phase begins, as a drag does), `cancel`, `wait` (nothing), `gif` (the GIF switch: a `select` then records).
-//! Once annotating: `tool=arrow|line|rect|ellipse|text|pencil|marker|number|censor|eraser|spotlight|crop|picker|select|area`, `drag=X1,Y1,X2,Y2`
+//! Once annotating: `tool=arrow|line|rect|ellipse|text|pencil|marker|number|censor|lens|eraser|spotlight|crop|picker|select|area`, `drag=X1,Y1,X2,Y2`
 //! (a press, a move and a release; a fifth number 1 holds Shift), `click=X,Y`, `type=TEXT` (typed into the text being edited),
 //! `colour=R,G,B`, `size=0|1|2`, `censor=pixelate|blur|solid`, and the keys by name: `undo`, `redo`, `delete`, `esc`, `enter`
-//! (the default action), `finish` (ends the typing), `backspace`, `newline`, `copy`, `save`, `copy_piece`, `cut`, `paste`. Pixel coordinates are the virtual screen's.
+//! (the default action), `finish` (ends the typing), `backspace`, `newline`, `copy`, `save`, `copy_piece`, `cut`, `paste`, `nudge=DX,DY`, `zoom=X,Y,N` (the wheel). Pixel coordinates are the virtual screen's.
 //! Steps are separated by `;`; one runs every 1.2 seconds (`HYPERSNIP_TEST_STEP_MS` changes it).
 //! A scripted run does not take the annotation keys from the keyboard (it is driven by its steps, and the person at the keyboard
 //! keeps typing); the key hook's own decisions are tested as pure code. `HYPERSNIP_TEST_OUT=<file>` makes the finished picture be written to that file, so a run can be checked pixel by pixel. `HYPERSNIP_TEST_NOCLIP=1` swaps the clipboard for one that takes everything and keeps nothing, so a test
@@ -24,6 +24,8 @@ pub enum Step {
     Point(i32, i32),
     Tab,
     Full,
+    /// The wheel at a screen point, this many notches (0: not zoomed).
+    Zoom((i32, i32), i8),
     Take(Rect),
     Select(Rect),
     Cancel,
@@ -48,6 +50,7 @@ fn tool_named(n: &str) -> Option<Tool> {
         "select" => Tool::Select,
         "area" => Tool::Area,
         "eraser" => Tool::Eraser,
+        "lens" => Tool::Lens,
         "arrow" => Tool::Arrow,
         "line" => Tool::Line,
         "rect" => Tool::Rect,
@@ -71,6 +74,7 @@ pub fn parse(text: &str) -> Vec<Step> {
             let raw = raw.trim();
             let (name, arg) = raw.split_once('=').unwrap_or((raw, ""));
             match (name, nums(arg).as_slice()) {
+                ("zoom", [x, y, n]) => Some(Step::Zoom((*x, *y), (*n).clamp(-12, 12) as i8)),
                 ("point", [x, y]) => Some(Step::Point(*x, *y)),
                 ("take", [l, t, r, b]) => Some(Step::Take(Rect::new(*l, *t, *r, *b))),
                 ("select", [l, t, r, b]) => Some(Step::Select(Rect::new(*l, *t, *r, *b))),
@@ -106,6 +110,10 @@ pub fn parse(text: &str) -> Vec<Step> {
                 ("copy_piece", _) => Some(Step::Command(Command::CopyPiece)),
                 ("cut", _) => Some(Step::Command(Command::Cut)),
                 ("paste", _) => Some(Step::Command(Command::Paste)),
+                ("nudge", _) => match nums(arg).as_slice() {
+                    [x, y] => Some(Step::Command(Command::Nudge(*x, *y))),
+                    _ => None,
+                },
                 ("save", _) => Some(Step::Command(Command::Save)),
                 ("pin", _) => Some(Step::Pin),
                 ("ocr", _) => Some(Step::Ocr),

@@ -28,7 +28,7 @@ pub const TOOLBAR_TOP: f32 = 20.0;
 /// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is that of its widest row, the second with a
 /// picked colour: 8 on each side; ten swatches of 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo,
 /// copy, save, save as, pin, OCR and close (8 of 32, 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the
-/// groups. 688 in all, 690 with a pixel of room on each side. (The first row is narrower: 15 tools, 621 with the censor's choices or the area's buttons.)
+/// groups. 688 in all, 690 with a pixel of room on each side. (The first row is narrower: 16 tools, 655 with the censor's choices or the area's buttons.)
 /// It was 740, and 60 to 80 px stood empty at the right of both rows.
 pub const ANNOT_BAR_W: f32 = 690.0;
 pub const ANNOT_BAR_H: f32 = 88.0;

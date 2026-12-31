@@ -21,7 +21,7 @@ use crate::annot::gesture::Gesture;
 use crate::annot::raster;
 use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Item, Kind, LINE_HEIGHT, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, handle_points};
 use crate::rect::Rect;
-use crate::snip::frame::crop_parts;
+use crate::snip::frame::{Frame, Part, crop_parts};
 use crate::snip::geom::Monitor;
 
 /// What makes a censor's preview: when any of it changes the picture is made again.
@@ -29,10 +29,47 @@ use crate::snip::geom::Monitor;
 struct PatchKey {
     /// What the censor acts on besides the captured screen: the items below it.
     below: Vec<Item>,
+    /// What hides a part of what a magnifying glass reads but was made after it (see `Kind::hides`).
+    later: Vec<Item>,
     rect: Rect,
     mode: CensorMode,
     width: u32,
     color: Color,
+    at: FRect,
+    sel: Rect,
+    connect: bool,
+}
+
+/// Where the picture is drawn: the point of the virtual screen at the window's top-left, and how many of its pixels a logical pixel of
+/// the window shows. Zoomed in, both differ from the monitor's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub left: f32,
+    pub top: f32,
+    pub scale: f32,
+}
+
+impl View {
+    /// The monitor as it is.
+    pub fn of(m: &Monitor) -> View {
+        View { left: m.rect.left as f32, top: m.rect.top as f32, scale: if m.scale > 0.0 { m.scale } else { 1.0 } }
+    }
+
+    /// The window point of `p`.
+    fn point(&self, p: model::PtF) -> (f32, f32) {
+        ((p.0 - self.left) / self.scale, (p.1 - self.top) / self.scale)
+    }
+
+    /// The virtual-screen point shown at the window point `p`.
+    pub fn back(&self, p: (f32, f32)) -> model::PtF {
+        (self.left + p.0 * self.scale, self.top + p.1 * self.scale)
+    }
+
+    /// A view `by` times closer that shows `p` at the window point `at`.
+    pub fn closer(&self, by: f32, p: model::PtF, at: (f32, f32)) -> View {
+        let scale = self.scale / by;
+        View { left: p.0 - at.0 * scale, top: p.1 - at.1 * scale, scale }
+    }
 }
 
 struct Patch {
@@ -45,13 +82,25 @@ pub struct Annot {
     pub doc: Doc,
     pub gesture: Gesture,
     patches: HashMap<u32, Patch>,
+    /// The pictures that were replaced, for the toolkit to let go of (a lens being dragged makes one at every move).
+    retired: Vec<Arc<RenderImage>>,
+    /// How far the view is zoomed in, what is shown in the middle of the snip, and the snip's rectangle it was made for.
+    zoom: f32,
+    focus: model::PtF,
+    zoomed_sel: Rect,
+    /// Where the arrow keys last put the pointer (screen pixels): a move to there is not the hand's, and Shift means "ten" then.
+    pub(super) stepped: Option<(i32, i32)>,
+    /// The picture point under the pointer when a drag began to move the view.
+    pan: Option<model::PtF>,
+    /// The snip as it is under a magnifying glass, kept while the glass is dragged over it.
+    under: Option<(Vec<Item>, Rect, bool, Arc<Frame>)>,
     /// The pictures of the pieces, by the bitmap's id; they live as long as the session (undo may bring any of them back).
     pub(super) images: HashMap<u64, Arc<RenderImage>>,
 }
 
 impl Annot {
     pub fn new(sel: Rect, limit: Rect, unit: f32) -> Annot {
-        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new() }
+        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new(), retired: Vec::new(), zoom: 1.0, focus: (0.0, 0.0), zoomed_sel: sel, pan: None, stepped: None, under: None }
     }
 
     /// The bytes of a censor's preview.
@@ -60,44 +109,174 @@ impl Annot {
         self.patches.get(&id)?.image.as_bytes(0)
     }
 
-    /// Makes the previews of the censors that have none or a stale one, and forgets those of censors that are gone. Called when a
-    /// change is over (not while a drag is going on).
+    /// How far the view is zoomed in. A snip whose rectangle changed is shown as it is again.
+    pub fn zoom(&self) -> f32 {
+        if self.zoomed_sel == self.doc.sel { self.zoom } else { 1.0 }
+    }
+
+    /// The picture point shown in the middle of the snip.
+    fn focus(&self) -> model::PtF {
+        let s = self.doc.sel_f();
+        let c = ((s.l + s.r) / 2.0, (s.t + s.b) / 2.0);
+        if self.zoom() <= 1.0 { c } else { self.focus }
+    }
+
+    /// The zoomed view of the snip for the monitor `m`.
+    pub fn view(&self, m: &Monitor) -> View {
+        let s = self.doc.sel_f();
+        let c = ((s.l + s.r) / 2.0, (s.t + s.b) / 2.0);
+        let base = View::of(m);
+        base.closer(self.zoom(), self.focus(), base.point(c))
+    }
+
+    /// The picture point under the screen point `p`.
+    pub fn to_doc(&self, p: model::PtF) -> model::PtF {
+        let (s, z, f) = (self.doc.sel_f(), self.zoom(), self.focus());
+        (f.0 + (p.0 - (s.l + s.r) / 2.0) / z, f.1 + (p.1 - (s.t + s.b) / 2.0) / z)
+    }
+
+    /// Sets the zoom and the middle, keeping what is shown inside the snip.
+    fn look_at(&mut self, zoom: f32, focus: model::PtF) {
+        let s = self.doc.sel_f();
+        // (only on the way out: a small step in, as a touchpad sends it, must not be rounded away)
+        let zoom = if zoom <= 1.0 || (zoom < 1.01 && zoom < self.zoom()) { 1.0 } else { zoom.min(model::ZOOM_MAX) };
+        let (hw, hh) = (s.width() / 2.0 / zoom, s.height() / 2.0 / zoom);
+        self.zoom = zoom;
+        self.focus = (focus.0.clamp(s.l + hw, (s.r - hw).max(s.l + hw)), focus.1.clamp(s.t + hh, (s.b - hh).max(s.t + hh)));
+        self.zoomed_sel = self.doc.sel;
+        self.doc.zoom = zoom;
+    }
+
+    /// Zooms by `by` keeping the picture point under the screen point `at` where it is (`None`: the middle).
+    pub fn zoom_by(&mut self, by: f32, at: Option<model::PtF>) {
+        let s = self.doc.sel_f();
+        let at = at.unwrap_or(((s.l + s.r) / 2.0, (s.t + s.b) / 2.0));
+        let held = self.to_doc(at);
+        let z = (self.zoom() * by).clamp(1.0, model::ZOOM_MAX);
+        let c = ((s.l + s.r) / 2.0, (s.t + s.b) / 2.0);
+        self.look_at(z, (held.0 - (at.0 - c.0) / z, held.1 - (at.1 - c.1) / z));
+    }
+
+    pub fn zoom_reset(&mut self) {
+        self.look_at(1.0, (0.0, 0.0));
+    }
+
+    /// A drag begins to move the zoomed view, at the screen point `p`.
+    pub fn pan_begin(&mut self, p: model::PtF) {
+        self.pan = (self.zoom() > 1.0).then(|| self.to_doc(p));
+    }
+
+    /// Whether the drag in hand moves the view; `p` is where the pointer is now.
+    pub fn pan_to(&mut self, p: model::PtF) -> bool {
+        let Some(held) = self.pan else { return false };
+        let (s, z) = (self.doc.sel_f(), self.zoom());
+        self.look_at(z, (held.0 - (p.0 - (s.l + s.r) / 2.0) / z, held.1 - (p.1 - (s.t + s.b) / 2.0) / z));
+        true
+    }
+
+    pub fn pan_end(&mut self) -> bool {
+        self.pan.take().is_some()
+    }
+
+    /// The pictures to let go of.
+    pub fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired)
+    }
+
+    /// The snip with `below` drawn on it.
+    fn under(&mut self, sources: &[Source], below: &[Item]) -> Option<Arc<Frame>> {
+        let sel = self.doc.sel;
+        let connect = self.doc.connect_steps;
+        if let Some((items, at, connected, f)) = &self.under
+            && *at == sel
+            && *connected == connect
+            && items == below
+        {
+            return Some(f.clone());
+        }
+        let parts: Vec<_> = sources.iter().map(Source::part).collect();
+        let mut f = crop_parts(&parts, sel)?;
+        if !raster::render(&mut f, (sel.left, sel.top), below, self.doc.connect_steps) {
+            return None;
+        }
+        let f = Arc::new(f);
+        self.under = Some((below.to_vec(), sel, connect, f.clone()));
+        Some(f)
+    }
+
+    /// Makes the previews of the censors and magnifying glasses that have none or a stale one, and forgets those of items that are
+    /// gone. Called when a change is over, and at every move of a glass.
     pub fn refresh_patches(&mut self, sources: &[Source]) {
-        let ids: Vec<u32> = self.doc.items.iter().filter(|i| matches!(i.kind, Kind::Censor { .. })).map(|i| i.id).collect();
-        self.patches.retain(|id, _| ids.contains(id));
-        let order = model::paint_order(&self.doc.items);
+        let order: Vec<Item> = model::paint_order(self.doc.items.iter().chain(self.doc.draft.iter())).into_iter().cloned().collect();
+        let wanted: Vec<u32> = order.iter().filter(|i| matches!(i.kind, Kind::Censor { .. } | Kind::Lens { .. })).map(|i| i.id).collect();
+        let gone: Vec<u32> = self.patches.keys().copied().filter(|id| !wanted.contains(id)).collect();
+        for id in gone {
+            self.retired.extend(self.patches.remove(&id).map(|p| p.image));
+        }
         for (ix, it) in order.iter().enumerate() {
-            let Kind::Censor { r, mode } = &it.kind else { continue };
-            let rect = r.to_rect(&self.doc.limit);
+            let (rect, mode) = match &it.kind {
+                Kind::Censor { r, mode } => (r.to_rect(&self.doc.limit), *mode),
+                Kind::Lens { .. } => (it.bounds().inflate(1.0).to_rect(&self.doc.sel), CensorMode::default()),
+                _ => continue,
+            };
             // (the dim of the spotlights is painted over everything by the overlay, so it is not in the picture)
-            let below: Vec<Item> = order[..ix].iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).map(|i| (*i).clone()).collect();
-            let key = PatchKey { below, rect, mode: *mode, width: it.width.to_bits(), color: it.color };
+            let below: Vec<Item> = order[..ix].iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).cloned().collect();
+            let later: Vec<Item> = match it.kind {
+                // (only what reaches the glass: each of these means drawing the whole snip again)
+                Kind::Lens { .. } => {
+                    let g = it.bounds();
+                    let reaches = |b: model::FRect| b.l < g.r && b.r > g.l && b.t < g.b && b.b > g.t;
+                    order[ix + 1..].iter().filter(|i| i.kind.hides() && reaches(i.bounds())).cloned().collect()
+                }
+                _ => Vec::new(),
+            };
+            let key = PatchKey { below, later, rect, mode, width: it.width.to_bits(), color: it.color, at: it.bounds(), sel: self.doc.sel, connect: self.doc.connect_steps };
             if self.patches.get(&it.id).is_some_and(|p| p.key == key) {
                 continue;
             }
-            match make_patch(sources, &key, it) {
-                Some(image) => {
-                    self.patches.insert(it.id, Patch { key, image });
-                }
-                None => {
-                    self.patches.remove(&it.id);
-                }
-            }
+            let image = self.make_patch(sources, &key, it);
+            let old = match image {
+                Some(image) => self.patches.insert(it.id, Patch { key, image }),
+                None => self.patches.remove(&it.id),
+            };
+            self.retired.extend(old.map(|p| p.image));
         }
     }
-}
 
-fn make_patch(sources: &[Source], key: &PatchKey, censor: &Item) -> Option<Arc<RenderImage>> {
-    let parts: Vec<_> = sources.iter().map(Source::part).collect();
-    let mut f = crop_parts(&parts, key.rect)?;
-    let mut items = key.below.clone();
-    items.push(censor.clone());
-    if !raster::render(&mut f, (key.rect.left, key.rect.top), &items, false) {
-        return None;
+    fn make_patch(&mut self, sources: &[Source], key: &PatchKey, item: &Item) -> Option<Arc<RenderImage>> {
+        let parts: Vec<_> = sources.iter().map(Source::part).collect();
+        // A glass reads what is around it: it is drawn on the piece of the kept picture, which ends at the snip's edge like the file.
+        // A censor with a glass below needs the whole snip too; else its own rectangle of the screen is enough.
+        let glass = matches!(item.kind, Kind::Lens { .. });
+        let whole = glass || key.below.iter().any(|i| matches!(i.kind, Kind::Lens { .. }));
+        let mut items = if whole { Vec::new() } else { key.below.clone() };
+        items.push(item.clone());
+        let f = if !key.later.is_empty() {
+            // (censors average over their whole rectangles: drawn on the whole snip, then the glass's piece cut from it)
+            items.extend(key.later.iter().cloned());
+            let mut all = (*self.under(sources, &key.below)?).clone();
+            if !raster::render(&mut all, (self.doc.sel.left, self.doc.sel.top), &items, key.connect) {
+                return None;
+            }
+            let part = Part { rect: self.doc.sel, width: all.width, height: all.height, bgra: &all.bgra, light: None };
+            crop_parts(&[part], key.rect)?
+        } else {
+            let mut f = if whole {
+                let under = self.under(sources, &key.below)?;
+                let part = Part { rect: self.doc.sel, width: under.width, height: under.height, bgra: &under.bgra, light: None };
+                crop_parts(&[part], key.rect)?
+            } else {
+                crop_parts(&parts, key.rect)?
+            };
+            if !raster::render(&mut f, (key.rect.left, key.rect.top), &items, key.connect) {
+                return None;
+            }
+            f
+        };
+        let (w, h) = (f.width, f.height);
+        let buf = image::RgbaImage::from_raw(w, h, f.bgra)?;
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
     }
-    let (w, h) = (f.width, f.height);
-    let buf = image::RgbaImage::from_raw(w, h, f.bgra)?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
 /// A colour of the model as the toolkit's.
@@ -105,42 +284,51 @@ pub fn hsla_of(c: Color, a: f32) -> Hsla {
     Rgba { r: f32::from(c.0) / 255.0, g: f32::from(c.1) / 255.0, b: f32::from(c.2) / 255.0, a }.into()
 }
 
-/// A virtual-screen point in the logical pixels of the window on `m`.
-fn lp(m: &Monitor, p: model::PtF) -> Point<Pixels> {
-    let s = if m.scale > 0.0 { m.scale } else { 1.0 };
-    point(px((p.0 - m.rect.left as f32) / s), px((p.1 - m.rect.top as f32) / s))
+/// A virtual-screen point in the logical pixels of the window.
+fn lp(v: &View, p: model::PtF) -> Point<Pixels> {
+    let (x, y) = v.point(p);
+    point(px(x), px(y))
 }
 
-fn lrect(m: &Monitor, r: FRect) -> Bounds<Pixels> {
-    let (a, b) = (lp(m, (r.l, r.t)), lp(m, (r.r, r.b)));
+fn lrect(v: &View, r: FRect) -> Bounds<Pixels> {
+    let (a, b) = (lp(v, (r.l, r.t)), lp(v, (r.r, r.b)));
     Bounds::new(a, size(b.x - a.x, b.y - a.y))
 }
 
 /// Everything the paint needs, copied out of the model (a canvas' closures must own their data).
 struct Paintable {
-    m: Monitor,
+    v: View,
+    /// The snip's rectangle in the window (it does not move with the zoom).
+    clip: Bounds<Pixels>,
     sel: Rect,
     crop: Option<FRect>,
     area: Option<FRect>,
     selected: Option<Item>,
     accent: Hsla,
-    unit: f32,
+    /// The selection frame's margin, picture pixels.
+    margin: f32,
 }
 
-/// The layer for the overlay of monitor `m`: censor previews, shapes, text, the selected item's frame, and the handles of the snip.
-pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> impl IntoElement {
+/// The layer of one window: censor previews, shapes, text and the selected item's frame, drawn through `v` and cut to `clip` (window
+/// coordinates). The snip on its monitor is `v = a.view(&m)` cut to the snip; the loupe is the same with a closer view in a small box.
+/// `sources`: given when the view is zoomed, the captured screen is then drawn through it too.
+pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, accent: Hsla, sources: Option<&[Source]>) -> Div {
     let doc = &a.doc;
-    let s = if m.scale > 0.0 { m.scale } else { 1.0 };
-    let sel_l = lrect(&m, doc.sel_f());
+    let s = v.scale;
+    let sel_l = clip;
     let (sx, sy, sw, sh) = (f32::from(sel_l.origin.x), f32::from(sel_l.origin.y), f32::from(sel_l.size.width), f32::from(sel_l.size.height));
-    let top = Paintable { m, sel: doc.sel, crop: doc.crop_draft, area: doc.area, selected: doc.selected.and_then(|id| doc.item(id)).cloned(), accent, unit: doc.unit };
+    let top = Paintable { v, clip, sel: doc.sel, crop: doc.crop_draft, area: doc.area, selected: doc.selected.and_then(|id| doc.item(id)).cloned(), accent, margin: 3.0 * doc.reach_unit() };
     // the clipped space: children are placed in WINDOW coordinates, the clip moves them back
     let mut inner = div().absolute().left(px(-sx)).top(px(-sy)).w(px(win_w)).h(px(win_h));
     let canvas_of = |f: Box<dyn FnOnce(&mut Window)>| canvas(|_, _, _| (), move |_, _, window, _| f(window)).absolute().left_0().top_0().w(px(win_w)).h(px(win_h));
     let picture = |image: &Arc<RenderImage>, r: FRect| {
-        let b = lrect(&m, r);
+        let b = lrect(&v, r);
         img(image.clone()).absolute().left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height).object_fit(ObjectFit::Fill)
     };
+
+    for source in sources.into_iter().flatten() {
+        inner = inner.child(picture(&source.image, FRect::of(source.rect)));
+    }
 
     let order = model::paint_order(doc.items.iter().chain(doc.draft.iter()));
     let holes: Vec<FRect> = order.iter().filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(*r) } else { None }).collect();
@@ -155,7 +343,7 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
             if !run.is_empty() {
                 let ops = std::mem::take(&mut run);
                 let sel = doc.sel;
-                inner = inner.child(canvas_of(Box::new(move |window| paint_ops(&ops, m, sel, accent, window))));
+                inner = inner.child(canvas_of(Box::new(move |window| paint_ops(&ops, v, sel, clip, accent, window))));
             }
             for t in texts.drain(..) {
                 inner = inner.child(t);
@@ -183,7 +371,7 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
                     inner = inner.child(picture(image, FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 }));
                 }
             }
-            Kind::Censor { .. } => match a.patches.get(&it.id) {
+            Kind::Censor { .. } | Kind::Lens { .. } => match a.patches.get(&it.id) {
                 Some(p) => {
                     flush!();
                     // (the picture is of `key.rect`; a part of it beyond the snip's edge is cut by the clip, so it is drawn whole)
@@ -193,7 +381,7 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
             },
             Kind::Text { at, text, .. } => {
                 let editing = doc.editing == Some(it.id);
-                let at = lp(&m, *at);
+                let at = lp(&v, *at);
                 let em = it.width / s;
                 // (the caret is only on the screen)
                 let shown = if editing { format!("{text}|") } else { text.clone() };
@@ -214,7 +402,7 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
             Kind::Number { at, n, label, label_ext, .. } => {
                 let editing = doc.editing == Some(it.id);
                 run.push(Op::Item { item: it.clone(), editing });
-                let c = lp(&m, *at);
+                let c = lp(&v, *at);
                 let r = it.width / s;
                 texts.push(
                     div()
@@ -232,7 +420,7 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
                         .child(n.to_string()),
                 );
                 if model::step_label_pill(*at, it.width, label, *label_ext, editing).is_some() {
-                    let lx = lp(&m, (at.0 + it.width + it.width * 0.35, at.1)).x;
+                    let lx = lp(&v, (at.0 + it.width + it.width * 0.35, at.1)).x;
                     let font = model::step_label_font(it.width) / s;
                     let shown = if editing { format!("{label}|") } else { label.clone() };
                     texts.push(
@@ -265,7 +453,7 @@ pub fn sel_handles(doc: &Doc, m: Monitor, accent: Hsla) -> Vec<Div> {
     handle_points(doc.sel_f())
         .into_iter()
         .map(|(_, p)| {
-            let at = lp(&m, p);
+            let at = lp(&View::of(&m), p);
             let half = 4.5;
             div().absolute().left(at.x - px(half)).top(at.y - px(half)).size(px(2.0 * half)).rounded(px(2.)).bg(hsla(0., 0., 1., 1.)).border_1().border_color(accent)
         })
@@ -287,10 +475,10 @@ enum Op {
     Item { item: Item, editing: bool },
 }
 
-fn paint_ops(ops: &[Op], m: Monitor, sel: Rect, accent: Hsla, window: &mut Window) {
-    let s = if m.scale > 0.0 { m.scale } else { 1.0 };
+fn paint_ops(ops: &[Op], v: View, sel: Rect, clip: Bounds<Pixels>, accent: Hsla, window: &mut Window) {
+    let s = v.scale;
     let sel = FRect::of(sel);
-    window.with_content_mask(Some(ContentMask { bounds: lrect(&m, sel) }), |window| {
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
         for op in ops {
             match op {
                 Op::Connectors(all) => {
@@ -299,12 +487,12 @@ fn paint_ops(ops: &[Op], m: Monitor, sel: Rect, accent: Hsla, window: &mut Windo
                         let shape = model::arrow_shape(start, end, w);
                         let lw = w / s;
                         for (d0, d1) in model::dashed_segments(start, shape.shaft_end, w * 3.0, w * 2.0) {
-                            if let Some(p) = path_of(&[lp(&m, d0), lp(&m, d1)], false, lw) {
+                            if let Some(p) = path_of(&[lp(&v, d0), lp(&v, d1)], false, lw) {
                                 window.paint_path(p, col);
                             }
                         }
                         let mut pb = PathBuilder::fill();
-                        pb.add_polygon(&[lp(&m, shape.tip), lp(&m, shape.left), lp(&m, shape.right)], true);
+                        pb.add_polygon(&[lp(&v, shape.tip), lp(&v, shape.left), lp(&v, shape.right)], true);
                         if let Ok(p) = pb.build() {
                             window.paint_path(p, col);
                         }
@@ -312,10 +500,10 @@ fn paint_ops(ops: &[Op], m: Monitor, sel: Rect, accent: Hsla, window: &mut Windo
                 }
                 Op::Dim(holes) => {
                     for piece in model::subtract_rects(sel, holes) {
-                        window.paint_quad(fill(lrect(&m, piece), hsla(0., 0., 0., SPOTLIGHT_DIM)));
+                        window.paint_quad(fill(lrect(&v, piece), hsla(0., 0., 0., SPOTLIGHT_DIM)));
                     }
                 }
-                Op::Item { item, editing } => paint_item(item, &m, s, *editing, accent, window),
+                Op::Item { item, editing } => paint_item(item, &v, s, *editing, accent, window),
             }
         }
     });
@@ -323,26 +511,25 @@ fn paint_ops(ops: &[Op], m: Monitor, sel: Rect, accent: Hsla, window: &mut Windo
 
 /// What lies over every item: the snip's outline, the crop and area rectangles and the selected item's frame.
 fn paint_top(f: &Paintable, window: &mut Window) {
-    let m = f.m;
+    let v = f.v;
     let sel = FRect::of(f.sel);
-    let sel_b = lrect(&m, sel);
     // the outline of the snip: painted whole (the window cuts what lies on another monitor)
-    window.paint_quad(outline(sel_b, f.accent, BorderStyle::Solid));
-    window.with_content_mask(Some(ContentMask { bounds: sel_b }), |window| {
+    window.paint_quad(outline(f.clip, f.accent, BorderStyle::Solid));
+    window.with_content_mask(Some(ContentMask { bounds: f.clip }), |window| {
         if let Some(c) = f.crop {
             for piece in model::subtract_rects(sel, &[c]) {
-                window.paint_quad(fill(lrect(&m, piece), hsla(0., 0., 0., 0.55)));
+                window.paint_quad(fill(lrect(&v, piece), hsla(0., 0., 0., 0.55)));
             }
-            window.paint_quad(outline(lrect(&m, c), f.accent, BorderStyle::Dashed));
+            window.paint_quad(outline(lrect(&v, c), f.accent, BorderStyle::Dashed));
         }
         if let Some(r) = f.area {
-            window.paint_quad(outline(lrect(&m, r), f.accent, BorderStyle::Dashed));
+            window.paint_quad(outline(lrect(&v, r), f.accent, BorderStyle::Dashed));
         }
         if let Some(it) = &f.selected {
-            let b = lrect(&m, it.bounds().inflate(3.0 * f.unit));
+            let b = lrect(&v, it.bounds().inflate(f.margin));
             window.paint_quad(outline(b, f.accent, BorderStyle::Dashed));
             for (_, p) in it.grips() {
-                let at = lp(&m, p);
+                let at = lp(&v, p);
                 let h = px(4.5);
                 window.paint_quad(quad(Bounds::new(point(at.x - h, at.y - h), size(h * 2.0, h * 2.0)), px(2.), hsla(0., 0., 1., 1.), px(1.), f.accent, BorderStyle::Solid));
             }
@@ -350,32 +537,32 @@ fn paint_top(f: &Paintable, window: &mut Window) {
     });
 }
 
-fn paint_item(it: &Item, m: &Monitor, s: f32, editing: bool, accent: Hsla, window: &mut Window) {
+fn paint_item(it: &Item, v: &View, s: f32, editing: bool, accent: Hsla, window: &mut Window) {
     let col = hsla_of(it.color, 1.0);
     let w = it.width / s;
     match &it.kind {
         Kind::Line { a, b } => {
-            if let Some(p) = path_of(&[lp(m, *a), lp(m, *b)], false, w) {
+            if let Some(p) = path_of(&[lp(v, *a), lp(v, *b)], false, w) {
                 window.paint_path(p, col);
             }
             // (round caps: a dot at each end, the toolkit's strokes are butt-capped)
-            dot(window, lp(m, *a), w / 2.0, col);
-            dot(window, lp(m, *b), w / 2.0, col);
+            dot(window, lp(v, *a), w / 2.0, col);
+            dot(window, lp(v, *b), w / 2.0, col);
         }
         Kind::Arrow { a, b } => {
             let shape = model::arrow_shape(*a, *b, it.width);
-            if let Some(p) = path_of(&[lp(m, *a), lp(m, shape.shaft_end)], false, w) {
+            if let Some(p) = path_of(&[lp(v, *a), lp(v, shape.shaft_end)], false, w) {
                 window.paint_path(p, col);
             }
-            dot(window, lp(m, *a), w / 2.0, col);
+            dot(window, lp(v, *a), w / 2.0, col);
             let mut pb = PathBuilder::fill();
-            pb.add_polygon(&[lp(m, shape.tip), lp(m, shape.left), lp(m, shape.right)], true);
+            pb.add_polygon(&[lp(v, shape.tip), lp(v, shape.left), lp(v, shape.right)], true);
             if let Ok(p) = pb.build() {
                 window.paint_path(p, col);
             }
         }
         Kind::Rect(r) => {
-            let b = lrect(m, r.inflate(it.width / 2.0));
+            let b = lrect(v, r.inflate(it.width / 2.0));
             window.paint_quad(quad(b, px(0.), hsla(0., 0., 0., 0.), px(w), col, BorderStyle::Solid));
         }
         Kind::Ellipse(r) => {
@@ -385,51 +572,57 @@ fn paint_item(it: &Item, m: &Monitor, s: f32, editing: bool, accent: Hsla, windo
             let pts: Vec<Point<Pixels>> = (0..n)
                 .map(|i| {
                     let a = i as f32 / n as f32 * std::f32::consts::TAU;
-                    lp(m, (cx + rx * a.cos(), cy + ry * a.sin()))
+                    lp(v, (cx + rx * a.cos(), cy + ry * a.sin()))
                 })
                 .collect();
             if let Some(p) = path_of(&pts, true, w) {
                 window.paint_path(p, col);
             }
         }
-        Kind::Pencil(v) => freehand(window, m, v, w, col),
-        Kind::Marker(v) => freehand(window, m, v, w * MARKER_FACTOR, hsla_of(it.color, MARKER_ALPHA)),
+        Kind::Pencil(pts) => freehand(window, v, pts, w, col),
+        Kind::Marker(pts) => freehand(window, v, pts, w * MARKER_FACTOR, hsla_of(it.color, MARKER_ALPHA)),
         Kind::Number { at, arrow, label, label_ext, .. } => {
             if let Some(tip) = arrow
                 && ((tip.0 - at.0).powi(2) + (tip.1 - at.1).powi(2)).sqrt() > it.width
             {
                 let aw = model::number_arrow_width(it.width);
                 let shape = model::arrow_shape(*at, *tip, aw);
-                if let Some(p) = path_of(&[lp(m, *at), lp(m, shape.shaft_end)], false, aw / s) {
+                if let Some(p) = path_of(&[lp(v, *at), lp(v, shape.shaft_end)], false, aw / s) {
                     window.paint_path(p, col);
                 }
                 let mut pb = PathBuilder::fill();
-                pb.add_polygon(&[lp(m, shape.tip), lp(m, shape.left), lp(m, shape.right)], true);
+                pb.add_polygon(&[lp(v, shape.tip), lp(v, shape.left), lp(v, shape.right)], true);
                 if let Ok(p) = pb.build() {
                     window.paint_path(p, col);
                 }
             }
             let r = px(it.width / s);
             if let Some(pill) = model::step_label_pill(*at, it.width, label, *label_ext, editing) {
-                window.paint_quad(fill(lrect(m, pill), col).corner_radii(r));
+                window.paint_quad(fill(lrect(v, pill), col).corner_radii(r));
             } else {
-                let c = lp(m, *at);
+                let c = lp(v, *at);
                 window.paint_quad(fill(Bounds::new(point(c.x - r, c.y - r), size(r * 2.0, r * 2.0)), col).corner_radii(r));
             }
         }
         // (only one with no picture yet comes here: while it is dragged, a frame; the picture is made when the button comes up)
         Kind::Censor { r, .. } => {
-            let b = lrect(m, *r);
+            let b = lrect(v, *r);
             window.paint_quad(fill(b, hsla(0., 0., 0., 0.35)));
             window.paint_quad(outline(b, accent, BorderStyle::Dashed));
         }
-        Kind::Fill(r) => window.paint_quad(fill(lrect(m, *r), col)),
-        Kind::Erase(v) => freehand(window, m, v, w, col),
+        // (zoomed in, the screen's picture is smoothed and bleeds half a pixel past the fill: it is laid half a pixel wider)
+        Kind::Fill(r) => window.paint_quad(fill(lrect(v, r.inflate(if s < 1.0 { 0.5 } else { 0.0 })), col)),
+        Kind::Erase(pts) => freehand(window, v, pts, w, col),
+        // (only one with no picture yet comes here: its ring)
+        Kind::Lens { at } => {
+            let b = lrect(v, FRect::from_pts(*at, *at).inflate(it.width));
+            window.paint_quad(quad(b, px(it.width / s), hsla(0., 0., 0., 0.), px(model::lens_ring(it.width) / s), col, BorderStyle::Solid));
+        }
         // (a picture element of the layer, not paint)
         Kind::Piece { .. } => {}
         Kind::Spotlight(r) => {
             // (its dim is painted for all of them together; the frame shows where this one is)
-            window.paint_quad(outline(lrect(m, *r), hsla(0., 0., 1., 0.7), BorderStyle::Dashed));
+            window.paint_quad(outline(lrect(v, *r), hsla(0., 0., 1., 0.7), BorderStyle::Dashed));
         }
         Kind::Text { .. } => {}
     }
@@ -441,30 +634,30 @@ fn dot(window: &mut Window, c: Point<Pixels>, r: f32, col: Hsla) {
 }
 
 /// A freehand line through the middle of each segment, the curve the file draws.
-fn freehand(window: &mut Window, m: &Monitor, v: &[model::PtF], w: f32, col: Hsla) {
-    match v {
+fn freehand(window: &mut Window, v: &View, pts: &[model::PtF], w: f32, col: Hsla) {
+    match pts {
         [] => {}
-        [only] => dot(window, lp(m, *only), w / 2.0, col),
+        [only] => dot(window, lp(v, *only), w / 2.0, col),
         [a, b] => {
-            if let Some(p) = path_of(&[lp(m, *a), lp(m, *b)], false, w) {
+            if let Some(p) = path_of(&[lp(v, *a), lp(v, *b)], false, w) {
                 window.paint_path(p, col);
             }
-            dot(window, lp(m, *a), w / 2.0, col);
-            dot(window, lp(m, *b), w / 2.0, col);
+            dot(window, lp(v, *a), w / 2.0, col);
+            dot(window, lp(v, *b), w / 2.0, col);
         }
         _ => {
             let mut pb = PathBuilder::stroke(px(w));
-            pb.move_to(lp(m, v[0]));
-            for i in 1..v.len() - 1 {
-                let mid = ((v[i].0 + v[i + 1].0) / 2.0, (v[i].1 + v[i + 1].1) / 2.0);
-                pb.curve_to(lp(m, mid), lp(m, v[i]));
+            pb.move_to(lp(v, pts[0]));
+            for i in 1..pts.len() - 1 {
+                let mid = ((pts[i].0 + pts[i + 1].0) / 2.0, (pts[i].1 + pts[i + 1].1) / 2.0);
+                pb.curve_to(lp(v, mid), lp(v, pts[i]));
             }
-            pb.line_to(lp(m, v[v.len() - 1]));
+            pb.line_to(lp(v, pts[pts.len() - 1]));
             if let Ok(p) = pb.build() {
                 window.paint_path(p, col);
             }
-            dot(window, lp(m, v[0]), w / 2.0, col);
-            dot(window, lp(m, v[v.len() - 1]), w / 2.0, col);
+            dot(window, lp(v, pts[0]), w / 2.0, col);
+            dot(window, lp(v, pts[pts.len() - 1]), w / 2.0, col);
         }
     }
 }

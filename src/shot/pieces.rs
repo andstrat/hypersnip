@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use super::annotate::Annot;
 use super::finish::Source;
-use crate::annot::model::{Bitmap, Color, FRect, Item, Kind, PtF};
+use crate::annot::model::{Bitmap, Color, FRect, Item, Kind, PtF, Tool};
 use crate::annot::raster;
 use crate::rect::Rect;
 use crate::snip::frame::{Frame, Part, crop_parts};
@@ -50,6 +50,8 @@ impl Annot {
     pub fn pick_erase_color(&mut self, sources: &[Source], p: PtF) {
         let r = self.doc.new_width() / 2.0 + 3.0;
         let rect = FRect::from_pts(p, p).inflate(r + 1.0).to_rect(&self.doc.sel);
+        // (a magnifying glass reads beyond any small box)
+        let rect = if self.doc.items.iter().any(|i| matches!(i.kind, Kind::Lens { .. })) { self.doc.sel } else { rect };
         let Some(f) = self.composite(sources, rect) else { return };
         let ring = (0..64).map(|i| {
             let a = i as f32 / 64.0 * std::f32::consts::TAU;
@@ -58,6 +60,35 @@ impl Annot {
         if let Some(c) = common_colour(&f, rect, ring) {
             self.doc.erase_color = c;
         }
+    }
+
+    /// The arrow keys: the chosen area becomes a piece first, then it (or the selected item) moves.
+    pub fn nudge(&mut self, sources: &[Source], d: PtF) {
+        if let Some(r) = self.doc.area
+            && let Some((bitmap, fill)) = self.take(sources, r)
+        {
+            self.doc.lift(bitmap, r, fill);
+            self.doc.nudge_goes_on();
+        }
+        self.doc.nudge(d);
+    }
+
+    /// The arrow keys while the loupe is on: where the pointer at `at` (screen pixels) goes to be `d` picture pixels further. They
+    /// are for the loupe while the area is being dragged out, and before there is anything they would move. `None`: they are not.
+    pub fn aim(&mut self, at: (i32, i32), d: (i32, i32)) -> Option<(i32, i32)> {
+        let free = !self.gesture.active() && self.doc.area.is_none() && self.doc.selected.is_none();
+        let p = (at.0 as f32, at.1 as f32);
+        if self.doc.tool != Tool::Area || !(self.gesture.choosing_area() || free) || !self.doc.sel_f().contains(p) {
+            return None;
+        }
+        // from the pixel the pointer is on, in the picture, and back to the screen (the two differ when zoomed in)
+        let (sel, z) = (self.doc.sel_f(), self.zoom());
+        let here = self.to_doc(p);
+        let want = ((here.0.round() + d.0 as f32).clamp(sel.l, sel.r), (here.1.round() + d.1 as f32).clamp(sel.t, sel.b));
+        let screen = |v: f32, now: f32, was: f32, lo: f32, hi: f32| (was + (v - now) * z).clamp(lo, hi).round() as i32;
+        let to = (screen(want.0, here.0, p.0, sel.l, sel.r), screen(want.1, here.1, p.1, sel.t, sel.b));
+        self.stepped = Some(to);
+        Some(to)
     }
 
     /// A drag inside the area is about to move it: the area becomes a piece.
@@ -283,5 +314,168 @@ mod tests {
         a.doc.add(rub);
         let f = export(&a, &src);
         assert!((45..55).all(|x| f.pixel(x, 70) == [255, 255, 255, 255]), "rubbed out");
+    }
+
+    #[test]
+    fn zoomed_points_go_to_the_picture_and_back_and_the_view_stays_in_the_snip() {
+        // a monitor left of the main one at 150 %
+        let m = crate::snip::geom::Monitor { rect: Rect::new(-2560, -400, 0, 1040), scale: 1.5 };
+        let mut a = Annot::new(Rect::new(-2000, -100, -1400, 300), Rect::new(-2560, -400, 0, 1040), 1.5);
+        a.zoom_by(3.0, Some((-1400.0, 300.0)));
+        assert_eq!(a.zoom(), 3.0);
+        let v = a.view(&m);
+        for screen in [(-2000.0, -100.0), (-1700.0, 100.0), (-1400.0, 300.0)] {
+            let p = a.to_doc(screen);
+            assert!(a.doc.sel_f().inflate(0.01).contains(p), "{p:?}");
+            // the view draws that picture point where the screen point is
+            let window = ((screen.0 + 2560.0) / 1.5, (screen.1 + 400.0) / 1.5);
+            let back = v.back(window);
+            assert!((back.0 - p.0).abs() < 0.01 && (back.1 - p.1).abs() < 0.01, "{back:?} {p:?}");
+        }
+        assert!((a.to_doc((-1400.0, 300.0)).0 - -1400.0).abs() < 0.01, "the corner stayed where it was");
+        a.doc.set_sel(FRect { l: -2000.0, t: -100.0, r: -1500.0, b: 300.0 });
+        assert_eq!(a.zoom(), 1.0, "another rectangle is shown as it is");
+    }
+
+    #[test]
+    fn zoom_alone_changes_nothing_and_a_screen_point_shows_the_picture_point_under_it() {
+        let (src, mut a) = (sources(), annot());
+        let before = export(&a, &src);
+        a.zoom_by(4.0, Some((0.0, 0.0)));
+        assert_eq!(export(&a, &src), before);
+        // screen (40, 40) shows picture (10, 10)
+        assert_eq!(a.to_doc((40.0, 40.0)), (10.0, 10.0));
+    }
+
+    #[test]
+    fn many_small_steps_of_the_wheel_zoom_in() {
+        let mut a = annot();
+        for _ in 0..30 {
+            a.zoom_by(1.25f32.powf(0.02), None);
+        }
+        assert!(a.zoom() > 1.1, "{}", a.zoom());
+        for _ in 0..40 {
+            a.zoom_by(1.25f32.powf(-0.02), None);
+        }
+        assert_eq!(a.zoom(), 1.0);
+    }
+
+    #[test]
+    fn a_magnifying_glass_shows_only_censored_pixels_and_its_preview_is_the_files() {
+        let (src, mut a) = (sources(), annot());
+        a.doc.tool = Tool::Censor;
+        let mut c = a.doc.new_item(Kind::Censor { r: SQUARE, mode: CensorMode::Solid });
+        c.color = Color(0, 255, 0);
+        a.doc.add(c);
+        a.doc.tool = Tool::Lens;
+        a.doc.size = 0;
+        let mut glass = a.doc.new_item(Kind::Lens { at: (25.0, 25.0) });
+        glass.width = 8.0;
+        let id = a.doc.add(glass);
+        let f = export(&a, &src);
+        // the disc's middle shows the middle of the square twice as large: all of it green, nothing of the red under it
+        for y in 21..29 {
+            for x in 21..29 {
+                assert_eq!(f.pixel(x, y), [0, 255, 0, 255], "{x},{y}");
+            }
+        }
+        a.refresh_patches(&src);
+        let preview = a.patch_bytes(id).unwrap().to_vec();
+        let r = a.doc.item(id).unwrap().bounds().inflate(1.0).to_rect(&a.doc.sel);
+        for y in 0..r.height() {
+            for x in 0..r.width() {
+                let i = ((y * r.width() + x) * 4) as usize;
+                assert_eq!(preview[i..i + 4], f.pixel((r.left + x) as u32, (r.top + y) as u32), "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_censor_made_after_a_magnifying_glass_hides_it() {
+        let (src, mut a) = (sources(), annot());
+        let mut glass = a.doc.new_item(Kind::Lens { at: (25.0, 25.0) });
+        glass.width = 10.0;
+        a.doc.add(glass);
+        let mut c = a.doc.new_item(Kind::Censor { r: FRect { l: 10.0, t: 10.0, r: 40.0, b: 40.0 }, mode: CensorMode::Solid });
+        c.color = Color(0, 255, 0);
+        a.doc.add(c);
+        assert_eq!(export(&a, &src).pixel(25, 25), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn a_chosen_area_is_lifted_by_an_arrow_key_and_the_whole_run_is_one_step() {
+        let (src, mut a) = (sources(), annot());
+        a.doc.tool = Tool::Area;
+        a.doc.area = Some(SQUARE);
+        for _ in 0..5 {
+            a.nudge(&src, (1.0, 0.0));
+        }
+        let f = export(&a, &src);
+        assert_eq!(f.pixel(34, 25), [0, 0, 255, 255]);
+        assert_eq!(f.pixel(22, 25), BACK);
+        assert_eq!(a.doc.undo_depth(), 1);
+        for _ in 0..200 {
+            a.nudge(&src, (10.0, 10.0));
+        }
+        assert_eq!(export(&a, &src).pixel(99, 99), [0, 0, 255, 255], "stopped at the corner");
+        assert_eq!(a.doc.undo_depth(), 1);
+        a.doc.undo();
+        assert!(a.doc.items.is_empty());
+    }
+
+    #[test]
+    fn the_arrow_keys_aim_the_loupe_until_there_is_something_to_move() {
+        let mut a = annot();
+        a.doc.tool = Tool::Area;
+        assert_eq!(a.aim((50, 50), (1, 0)), Some((51, 50)));
+        assert_eq!(a.aim((99, 99), (10, 10)), Some((100, 100)), "stops at the snip's edge");
+        assert_eq!(a.aim((500, 50), (1, 0)), None, "the pointer is outside the snip");
+        // while the area is dragged out
+        a.gesture.press(&mut a.doc, (20.0, 20.0), false);
+        a.gesture.moved(&mut a.doc, (60.0, 60.0), false);
+        assert_eq!(a.aim((60, 60), (0, -1)), Some((60, 59)));
+        a.gesture.released(&mut a.doc, (60.0, 60.0), false);
+        assert_eq!(a.aim((60, 60), (1, 0)), None, "there is an area: the keys move it");
+        a.doc.area = None;
+        // zoomed in four times, one picture pixel is four of the screen's
+        a.zoom_by(4.0, Some((50.0, 50.0)));
+        assert_eq!(a.aim((50, 50), (1, 0)), Some((54, 50)));
+        a.doc.tool = Tool::Rect;
+        assert_eq!(a.aim((50, 50), (1, 0)), None);
+    }
+
+    #[test]
+    fn what_is_hidden_after_a_glass_was_placed_is_hidden_in_the_glass_too() {
+        // over the square only: the glass enlarges it to twice the size, well beyond what is hidden
+        let censor = Kind::Censor { r: SQUARE, mode: CensorMode::Solid };
+        let fill = Kind::Fill(SQUARE);
+        let erase = Kind::Erase(vec![(SQUARE.l, 25.0), (SQUARE.r, 25.0)]);
+        for (kind, width) in [(censor, 1.0), (fill, 1.0), (erase, SQUARE.b - SQUARE.t + 2.0)] {
+            let (src, mut a) = (sources(), annot());
+            let mut glass = a.doc.new_item(Kind::Lens { at: (25.0, 25.0) });
+            glass.width = 14.0;
+            let id = a.doc.add(glass);
+            let mut hider = a.doc.new_item(kind.clone());
+            (hider.color, hider.width) = (Color(0, 255, 0), width);
+            a.doc.add(hider);
+            let red = |p: &[u8]| p[2] > p[1].saturating_add(40) && p[2] > p[0].saturating_add(40);
+            // (the ring is the glass's own red: look inside it)
+            let inside = |x: i32, y: i32| ((x as f32 + 0.5 - 25.0).powi(2) + (y as f32 + 0.5 - 25.0).powi(2)).sqrt() < 12.0;
+            let f = export(&a, &src);
+            for y in 0..100 {
+                for x in 0..100 {
+                    assert!(!inside(x, y) || !red(&f.pixel(x as u32, y as u32)), "{kind:?}: the original shows at {x},{y}");
+                }
+            }
+            a.refresh_patches(&src);
+            let r = a.doc.item(id).unwrap().bounds().inflate(1.0).to_rect(&a.doc.sel);
+            let preview = a.patch_bytes(id).unwrap();
+            for y in r.top..r.bottom {
+                for x in r.left..r.right {
+                    let i = (((y - r.top) * r.width() + x - r.left) * 4) as usize;
+                    assert!(!inside(x, y) || !red(&preview[i..i + 4]), "{kind:?}: and on the screen at {x},{y}");
+                }
+            }
+        }
     }
 }

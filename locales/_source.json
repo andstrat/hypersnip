@@ -114,6 +114,12 @@
   "en": "Eraser"
  },
  {
+  "id": "a7c3ada4",
+  "key": "Magnifying glass",
+  "tr": "Magnifying glass",
+  "en": "Magnifying glass"
+ },
+ {
   "id": "48bf9f46",
   "key": "Cut the area (Ctrl+X)",
   "tr": "Cut the area (Ctrl+X)",

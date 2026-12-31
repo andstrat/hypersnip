@@ -100,6 +100,31 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
                     pm.fill_rect(rect, &paint(it.color, 1.0, false), Transform::identity(), None);
                 }
             }
+            Kind::Lens { at } => {
+                // (see `Kind::hides`)
+                let mut seen = pm.clone();
+                for later in order[ix + 1..].iter().filter(|i| i.kind.hides()) {
+                    match &later.kind {
+                        Kind::Censor { r, mode } => {
+                            let px = local_rect(r).to_rect(&Rect::new(0, 0, w as i32, h as i32));
+                            censor::apply(seen.data_mut(), w, h, px, *mode, later.width, Color(later.color.2, later.color.1, later.color.0));
+                        }
+                        Kind::Piece { at, bitmap } => {
+                            let at = local(*at);
+                            blit(&mut seen, bitmap, (at.0.round() as i32, at.1.round() as i32));
+                        }
+                        Kind::Fill(r) => {
+                            let r = local_rect(r);
+                            if let Some(rect) = tiny_skia::Rect::from_ltrb(r.l, r.t, r.r, r.b) {
+                                seen.fill_rect(rect, &paint(later.color, 1.0, false), Transform::identity(), None);
+                            }
+                        }
+                        Kind::Erase(v) => stroke_points(&mut seen, v.iter().map(|p| local(*p)).collect(), later.width, &paint(later.color, 1.0, true)),
+                        _ => {}
+                    }
+                }
+                lens(&mut pm, &seen, local(*at), it.width, it.color);
+            }
             Kind::Erase(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width, &paint(it.color, 1.0, true)),
             Kind::Line { a, b } => {
                 let (a, b) = (local(*a), local(*b));
@@ -232,6 +257,47 @@ fn blit(pm: &mut Pixmap, b: &model::Bitmap, at: (i32, i32)) {
             let d = (dy as usize * pw as usize + dx as usize) * 4;
             data[d..d + 4].copy_from_slice(&[b.bgra[s + 2], b.bgra[s + 1], b.bgra[s], 255]);
         }
+    }
+}
+
+/// The magnifying glass: what is under the middle of the disc, enlarged to fill it, then the ring. It reads the picture as it is at
+/// this place in the order with everything that hides applied (`seen`), so what is hidden stays hidden in the glass.
+fn lens(pm: &mut Pixmap, seen: &Pixmap, c: PtF, radius: f32, ring: Color) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let before = seen.data();
+    // (between four pixels, so that the enlarged picture has no blocks; beyond the edge: the edge's)
+    let sample = |x: f32, y: f32| -> [f32; 3] {
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let px = |dx: i32, dy: i32| {
+            let ix = (x0 as i32 + dx).clamp(0, w - 1);
+            let iy = (y0 as i32 + dy).clamp(0, h - 1);
+            let i = (iy * w + ix) as usize * 4;
+            [f32::from(before[i]), f32::from(before[i + 1]), f32::from(before[i + 2])]
+        };
+        let (a, b, d, e) = (px(0, 0), px(1, 0), px(0, 1), px(1, 1));
+        std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (d[k] * (1.0 - fx) + e[k] * fx) * fy)
+    };
+    let data = pm.data_mut();
+    for y in ((c.1 - radius - 1.0).floor() as i32).max(0)..((c.1 + radius + 1.0).ceil() as i32).min(h) {
+        for x in ((c.0 - radius - 1.0).floor() as i32).max(0)..((c.0 + radius + 1.0).ceil() as i32).min(w) {
+            let (dx, dy) = (x as f32 + 0.5 - c.0, y as f32 + 0.5 - c.1);
+            let cover = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            let big = sample(c.0 + dx / model::LENS_ZOOM, c.1 + dy / model::LENS_ZOOM);
+            let i = (y * w + x) as usize * 4;
+            for k in 0..3 {
+                data[i + k] = (f32::from(data[i + k]) * (1.0 - cover) + big[k] * cover).round() as u8;
+            }
+        }
+    }
+    let mut pb = PathBuilder::new();
+    pb.push_circle(c.0, c.1, radius);
+    if let Some(path) = pb.finish() {
+        pm.stroke_path(&path, &paint(ring, 1.0, true), &stroke(model::lens_ring(radius), LineCap::Butt, LineJoin::Round), Transform::identity(), None);
     }
 }
 

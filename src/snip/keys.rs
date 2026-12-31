@@ -14,14 +14,14 @@
 //!
 //! ANNOTATING (step 1b). Once a region is chosen the user draws on it and types text, and the overlay still has no keyboard: so the same
 //! hook takes more while an annotation session is on ([`KeyGrab::begin_annotate`]): the keys that mean something there (letters, digits,
-//! punctuation, Enter, Backspace, Delete, Tab, the arrows, Escape, and Ctrl+Z / Y / C / S / X / V) are swallowed and queued as events
+//! punctuation, Enter, Backspace, Delete, Tab, the arrows, Escape, and Ctrl+Z / Y / C / S / X / V / 0 / Plus / Minus) are swallowed and queued as events
 //! ([`take_events`]); while a text is being typed ([`KeyGrab::set_typing`]) each also carries the characters it makes in the layout of
 //! the program that has the foreground (`ToUnicodeEx` with the flag that leaves the layout's dead-key state alone). The rules that keep
 //! it safe:
 //! * Off unless a session asked for it, and gone with the [`KeyGrab`]: a key is never swallowed after the session ends.
 //! * Fail-open: the hook swallows only while the interface thread keeps beating ([`beat`]); a thread that hangs for two seconds leaves
 //!   the keyboard to the system again at once, without anyone doing anything.
-//! * Modifier keys, Alt and Windows-key chords (Alt+Tab, Win+D), Ctrl chords other than those six, function keys and media keys always
+//! * Modifier keys, Alt and Windows-key chords (Alt+Tab, Win+D), Ctrl chords other than those, function keys and media keys always
 //!   pass. AltGr counts as typing (it makes `@` and `\` on many layouts), not as Ctrl.
 //! * A key that was already down when the session began is not ours (it passes, with its repeats) until seen up once, the same rule as
 //!   the three keys above; and only a key whose press was taken has its release taken.
@@ -247,8 +247,8 @@ fn annot_wants(vk: u32, m: Mods) -> bool {
         return false;
     }
     if m.ctrl {
-        // Ctrl+Z, Y, C, S, X, V: undo, redo, copy, save, cut, paste. Every other chord (Ctrl+W, Ctrl+Tab...) is the program underneath's
-        return matches!(vk, 0x5A | 0x59 | 0x43 | 0x53 | 0x58 | 0x56);
+        // Ctrl+Z, Y, C, S, X, V: undo, redo, copy, save, cut, paste; Ctrl+0, Plus, Minus: the zoom. Every other chord (Ctrl+W, Ctrl+Tab...) is the program underneath's
+        return matches!(vk, 0x5A | 0x59 | 0x43 | 0x53 | 0x58 | 0x56 | 0x30 | 0x60 | 0x6B | 0x6D | 0xBB | 0xBD);
     }
     true
 }

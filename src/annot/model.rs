@@ -98,6 +98,7 @@ pub enum Tool {
     Marker,
     Number,
     Censor,
+    Lens,
     Eraser,
     Spotlight,
     Crop,
@@ -106,7 +107,7 @@ pub enum Tool {
 
 impl Tool {
     /// The bar's order.
-    pub const ALL: [Tool; 15] = [Tool::Select, Tool::Area, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Eraser, Tool::Spotlight, Tool::Crop, Tool::Picker];
+    pub const ALL: [Tool; 16] = [Tool::Select, Tool::Area, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Lens, Tool::Eraser, Tool::Spotlight, Tool::Crop, Tool::Picker];
 
     /// The single letter that picks it.
     pub fn letter(self) -> char {
@@ -123,6 +124,7 @@ impl Tool {
             Tool::Number => 'N',
             Tool::Censor => 'B',
             Tool::Eraser => 'E',
+            Tool::Lens => 'G',
             Tool::Spotlight => 'H',
             Tool::Crop => 'C',
             Tool::Picker => 'I',
@@ -185,12 +187,21 @@ pub enum Kind {
     Fill(FRect),
     /// The eraser's stroke, in the item's colour, `width` wide.
     Erase(Vec<PtF>),
+    /// A magnifying glass: a disc of radius `width` around `at` that shows what lies under its middle, [`LENS_ZOOM`] times as large,
+    /// with a ring in the item's colour.
+    Lens { at: PtF },
 }
 
 impl Kind {
-    /// Pieces, fills and eraser strokes change the picture itself: they cover whatever was there before them.
+    /// What hides or replaces a part of the picture. A magnifying glass reads the picture with all of these applied, the later ones
+    /// too: enlarged, a part of what was hidden would otherwise show beside it.
+    pub fn hides(&self) -> bool {
+        matches!(self, Kind::Censor { .. } | Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_))
+    }
+
+    /// Pieces, fills, eraser strokes and magnifying glasses change the picture itself: they cover whatever was there before them.
     pub fn covers(&self) -> bool {
-        matches!(self, Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_))
+        matches!(self, Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_) | Kind::Lens { .. })
     }
 }
 
@@ -248,6 +259,14 @@ pub fn number_arrow_width(radius: f32) -> f32 {
 }
 /// The marker (highlighter) is this many times wider than the stroke of the same size, and translucent.
 pub const MARKER_FACTOR: f32 = 4.0;
+/// How much larger a magnifying glass shows what is under it.
+pub const LENS_ZOOM: f32 = 2.0;
+/// The width of its ring, for a lens of this radius.
+pub fn lens_ring(radius: f32) -> f32 {
+    (radius * 0.04).max(2.0)
+}
+/// How far the picture can be zoomed while working on it.
+pub const ZOOM_MAX: f32 = 8.0;
 pub const MARKER_ALPHA: f32 = 0.38;
 /// How dark a spotlight dims what is outside it.
 pub const SPOTLIGHT_DIM: f32 = 0.6;
@@ -291,6 +310,7 @@ impl Item {
         let pad = match &self.kind {
             Kind::Marker(_) => self.width * MARKER_FACTOR / 2.0,
             Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) | Kind::Piece { .. } | Kind::Fill(_) => 0.0,
+            Kind::Lens { .. } => lens_ring(self.width) / 2.0,
             _ => self.width / 2.0,
         };
         let pts = |v: &[PtF]| {
@@ -306,6 +326,7 @@ impl Item {
             Kind::Pencil(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
             Kind::Piece { at, bitmap } => FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 },
             Kind::Fill(r) => *r,
+            Kind::Lens { at } => FRect::from_pts(*at, *at).inflate(self.width),
             Kind::Number { at, arrow, label, label_ext, .. } => {
                 let disc = step_label_pill(*at, self.width, label, *label_ext, false)
                     .unwrap_or(FRect { l: at.0 - self.width, t: at.1 - self.width, r: at.0 + self.width, b: at.1 + self.width });
@@ -344,6 +365,7 @@ impl Item {
             Kind::Text { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => self.bounds().inflate(tol).contains(p),
             Kind::Piece { .. } | Kind::Fill(_) => self.bounds().contains(p),
             Kind::Erase(v) => polyline_hit(v, p, half),
+            Kind::Lens { at } => ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= self.width + tol,
             Kind::Pencil(v) => polyline_hit(v, p, half + tol),
             Kind::Marker(v) => polyline_hit(v, p, half * MARKER_FACTOR + tol),
             Kind::Number { at, arrow, label, label_ext, .. } => {
@@ -374,6 +396,7 @@ impl Item {
             Kind::Piece { at, bitmap } => Kind::Piece { at: ((at.0 + d.0).round(), (at.1 + d.1).round()), bitmap: bitmap.clone() },
             Kind::Fill(r) => Kind::Fill(r.translate(d)),
             Kind::Erase(v) => Kind::Erase(v.iter().map(|p| mv(*p)).collect()),
+            Kind::Lens { at } => Kind::Lens { at: mv(*at) },
         };
         Item { kind, ..self.clone() }
     }
@@ -687,6 +710,10 @@ pub struct Doc {
     pub area: Option<FRect>,
     /// The piece last copied or cut, and where it was taken from (or last pasted). Not part of the history.
     pub clip: Option<(Arc<Bitmap>, PtF)>,
+    /// How far the view is zoomed in (1: not at all): a click's reach is as many times smaller in the picture.
+    pub zoom: f32,
+    /// The item being moved by the arrow keys and the history's length then: further presses are the same step.
+    nudged: Option<(u32, usize)>,
     /// The colour the next eraser stroke gets: what surrounds the place where it starts.
     pub erase_color: Color,
     /// The text item being edited was made by this edit (an empty one is dropped, and the history entry of its making with it).
@@ -716,6 +743,8 @@ impl Doc {
             editing: None,
             area: None,
             clip: None,
+            zoom: 1.0,
+            nudged: None,
             erase_color: Color(255, 255, 255),
             edit_fresh: false,
             undo: Vec::new(),
@@ -725,7 +754,12 @@ impl Doc {
 
     /// The reach of a click on a thin thing, device px.
     pub fn tolerance(&self) -> f32 {
-        6.0 * self.unit
+        6.0 * self.reach_unit()
+    }
+
+    /// [`Doc::unit`] for what the pointer can reach: smaller in the picture while the view is zoomed in.
+    pub fn reach_unit(&self) -> f32 {
+        self.unit / self.zoom.max(1.0)
     }
 
     pub fn sel_f(&self) -> FRect {
@@ -756,6 +790,7 @@ impl Doc {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.nudged = None;
     }
 
     fn restore(&mut self, s: Snap) {
@@ -766,6 +801,7 @@ impl Doc {
         self.crop_draft = None;
         self.editing = None;
         self.area = None;
+        self.nudged = None;
         self.edit_fresh = false;
         if self.selected.is_some_and(|id| !self.items.iter().any(|i| i.id == id)) {
             self.selected = None;
@@ -835,6 +871,13 @@ impl Doc {
         self.items.iter_mut().find(|i| i.id == id)
     }
 
+    /// Whether a grip of the selected item is within reach of `p` (the corners of an ellipse lie off its outline).
+    pub fn grip_at(&self, p: PtF) -> bool {
+        let reach = 7.0 * self.reach_unit();
+        let selected = self.selected.and_then(|id| self.item(id));
+        selected.is_some_and(|it| it.grips().into_iter().any(|(_, q)| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) <= reach * reach))
+    }
+
     /// The item under `p`, the topmost.
     pub fn top_hit(&self, p: PtF) -> Option<u32> {
         let tol = self.tolerance();
@@ -850,6 +893,7 @@ impl Doc {
             Tool::Number => NUMBER_R[ix] * self.unit,
             Tool::Censor => [8.0, 14.0, 24.0][ix] * self.unit,
             Tool::Eraser => [12.0, 28.0, 60.0][ix] * self.unit,
+            Tool::Lens => [50.0, 80.0, 130.0][ix] * self.unit,
             _ => STROKES[ix] * self.unit,
         }
     }
@@ -899,6 +943,42 @@ impl Doc {
             Kind::Piece { at, bitmap } => Some((bitmap.clone(), *at)),
             _ => None,
         }
+    }
+
+    /// How far `item` may move of the wanted `d`: a piece stays inside the snip (one larger than the snip moves freely).
+    pub fn keep_inside(&self, item: &Item, d: PtF) -> PtF {
+        if !matches!(item.kind, Kind::Piece { .. }) {
+            return d;
+        }
+        let (b, sel) = (item.bounds(), self.sel_f());
+        let keep = |v: f32, lo: f32, hi: f32| if lo <= hi { v.clamp(lo, hi) } else { v };
+        (keep(d.0, sel.l - b.l, sel.r - b.r), keep(d.1, sel.t - b.t, sel.b - b.b))
+    }
+
+    /// A press begins something new: the next arrow key is its own step.
+    pub fn end_nudge(&mut self) {
+        self.nudged = None;
+    }
+
+    /// The arrow keys move the selected item by `d`. A run of presses is one step, together with the lift that began it.
+    pub fn nudge(&mut self, d: PtF) -> bool {
+        let Some(item) = self.selected.and_then(|id| self.item(id)).cloned() else { return false };
+        self.finish_edit();
+        let d = self.keep_inside(&item, d);
+        if d == (0.0, 0.0) {
+            return false;
+        }
+        if self.nudged != Some((item.id, self.undo.len())) {
+            self.push_undo();
+        }
+        self.replace_item(item.id, item.moved(d));
+        self.nudged = Some((item.id, self.undo.len()));
+        true
+    }
+
+    /// The step just taken (a lift) and the arrow keys that follow it are one.
+    pub fn nudge_goes_on(&mut self) {
+        self.nudged = self.selected.map(|id| (id, self.undo.len()));
     }
 
     fn push_item(&mut self, kind: Kind, color: Color) -> u32 {
@@ -960,7 +1040,7 @@ impl Doc {
     pub fn set_color(&mut self, c: Color) {
         self.color = c;
         if let Some(id) = self.selected
-            && self.item(id).is_some_and(|i| i.color != c && !i.kind.covers())
+            && self.item(id).is_some_and(|i| i.color != c && (!i.kind.covers() || matches!(i.kind, Kind::Lens { .. })))
         {
             self.push_undo();
             if let Some(i) = self.item_mut(id) {
@@ -1137,6 +1217,7 @@ pub fn tool_of(k: &Kind) -> Tool {
         Kind::Spotlight(_) => Tool::Spotlight,
         Kind::Piece { .. } | Kind::Fill(_) => Tool::Area,
         Kind::Erase(_) => Tool::Eraser,
+        Kind::Lens { .. } => Tool::Lens,
     }
 }
 
@@ -1157,7 +1238,7 @@ mod tests {
     #[test]
     fn the_tool_letters_are_the_ones_of_the_brief_and_unique() {
         let letters: String = Tool::ALL.iter().map(|t| t.letter()).collect();
-        assert_eq!(letters, "SXALROTPMNBEHCI");
+        assert_eq!(letters, "SXALROTPMNBGEHCI");
         for t in Tool::ALL {
             assert_eq!(Tool::of_letter(t.letter().to_ascii_lowercase()), Some(t));
         }
