@@ -8,6 +8,9 @@
 //! scale of the monitor the snip began on, and the three sizes of the tool bar are multiples of it, so a stroke looks the same size on
 //! the screen it was drawn on and is exactly that many pixels in the file.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::rect::Rect;
 
 pub type PtF = (f32, f32);
@@ -84,6 +87,8 @@ pub const STANDARD: [Color; 8] = [
 pub enum Tool {
     #[default]
     Select,
+    /// A rectangle of the picture to cut, copy or move.
+    Area,
     Arrow,
     Line,
     Rect,
@@ -93,6 +98,7 @@ pub enum Tool {
     Marker,
     Number,
     Censor,
+    Eraser,
     Spotlight,
     Crop,
     Picker,
@@ -100,13 +106,13 @@ pub enum Tool {
 
 impl Tool {
     /// The bar's order.
-    pub const ALL: [Tool; 13] =
-        [Tool::Select, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Spotlight, Tool::Crop, Tool::Picker];
+    pub const ALL: [Tool; 15] = [Tool::Select, Tool::Area, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Eraser, Tool::Spotlight, Tool::Crop, Tool::Picker];
 
     /// The single letter that picks it.
     pub fn letter(self) -> char {
         match self {
             Tool::Select => 'S',
+            Tool::Area => 'X',
             Tool::Arrow => 'A',
             Tool::Line => 'L',
             Tool::Rect => 'R',
@@ -116,6 +122,7 @@ impl Tool {
             Tool::Marker => 'M',
             Tool::Number => 'N',
             Tool::Censor => 'B',
+            Tool::Eraser => 'E',
             Tool::Spotlight => 'H',
             Tool::Crop => 'C',
             Tool::Picker => 'I',
@@ -136,6 +143,29 @@ pub enum CensorMode {
     Solid,
 }
 
+/// The pixels of a piece cut or copied out of the picture, BGRA, top row first. Shared (items are cloned at every paint and every
+/// undo step) and told apart by `id`, so comparing two items never compares pictures.
+#[derive(Debug)]
+pub struct Bitmap {
+    pub id: u64,
+    pub w: u32,
+    pub h: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl Bitmap {
+    pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Arc<Bitmap> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Bitmap { id: NEXT.fetch_add(1, Ordering::Relaxed), w, h, bgra })
+    }
+}
+
+impl PartialEq for Bitmap {
+    fn eq(&self, o: &Bitmap) -> bool {
+        self.id == o.id
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Arrow { a: PtF, b: PtF },
@@ -149,6 +179,52 @@ pub enum Kind {
     Number { at: PtF, n: u32, arrow: Option<PtF>, label: String, label_ext: (f32, f32) },
     Censor { r: FRect, mode: CensorMode },
     Spotlight(FRect),
+    /// A piece of the picture, pasted or moved; `at` is its top-left in whole pixels.
+    Piece { at: PtF, bitmap: Arc<Bitmap> },
+    /// What a cut leaves: the item's colour over the rectangle.
+    Fill(FRect),
+    /// The eraser's stroke, in the item's colour, `width` wide.
+    Erase(Vec<PtF>),
+}
+
+impl Kind {
+    /// Pieces, fills and eraser strokes change the picture itself: they cover whatever was there before them.
+    pub fn covers(&self) -> bool {
+        matches!(self, Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_))
+    }
+}
+
+/// The order the items are drawn in, on the screen and in the file: the order they were made in, except that a censor goes under the
+/// drawings, but never under a piece, a fill or an eraser stroke made before it (a pasted piece could otherwise not be censored).
+pub fn paint_order<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
+    let mut out: Vec<&Item> = Vec::new();
+    let mut censor_at = 0;
+    for it in items {
+        if matches!(it.kind, Kind::Censor { .. }) {
+            out.insert(censor_at, it);
+            censor_at += 1;
+        } else {
+            out.push(it);
+            if it.kind.covers() {
+                censor_at = out.len();
+            }
+        }
+    }
+    out
+}
+
+/// Where in [`paint_order`] the arrows between numbered markers go: under the first marker, so that what covers the picture later
+/// covers them too.
+pub fn connectors_at(order: &[&Item]) -> Option<usize> {
+    order.iter().position(|i| matches!(i.kind, Kind::Number { .. }))
+}
+
+/// Where in [`paint_order`] the spotlights' dim goes (before the item at this index; the length: after all): at the first spotlight, but
+/// over every piece, fill, eraser stroke and censor, so that what was moved afterwards is dimmed like the rest of the picture.
+pub fn dim_at(order: &[&Item]) -> Option<usize> {
+    let first = order.iter().position(|i| matches!(i.kind, Kind::Spotlight(_)))?;
+    let changed = order.iter().rposition(|i| i.kind.covers() || matches!(i.kind, Kind::Censor { .. })).map_or(0, |i| i + 1);
+    Some(first.max(changed))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -214,7 +290,7 @@ impl Item {
     pub fn bounds(&self) -> FRect {
         let pad = match &self.kind {
             Kind::Marker(_) => self.width * MARKER_FACTOR / 2.0,
-            Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => 0.0,
+            Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) | Kind::Piece { .. } | Kind::Fill(_) => 0.0,
             _ => self.width / 2.0,
         };
         let pts = |v: &[PtF]| {
@@ -227,7 +303,9 @@ impl Item {
             Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) => *r,
             Kind::Censor { r, .. } => *r,
             Kind::Text { at, ext, .. } => FRect { l: at.0, t: at.1, r: at.0 + ext.0, b: at.1 + ext.1 },
-            Kind::Pencil(v) | Kind::Marker(v) => pts(v),
+            Kind::Pencil(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
+            Kind::Piece { at, bitmap } => FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 },
+            Kind::Fill(r) => *r,
             Kind::Number { at, arrow, label, label_ext, .. } => {
                 let disc = step_label_pill(*at, self.width, label, *label_ext, false)
                     .unwrap_or(FRect { l: at.0 - self.width, t: at.1 - self.width, r: at.0 + self.width, b: at.1 + self.width });
@@ -264,6 +342,8 @@ impl Item {
                 (k - 1.0).abs() * r_px <= half + tol
             }
             Kind::Text { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => self.bounds().inflate(tol).contains(p),
+            Kind::Piece { .. } | Kind::Fill(_) => self.bounds().contains(p),
+            Kind::Erase(v) => polyline_hit(v, p, half),
             Kind::Pencil(v) => polyline_hit(v, p, half + tol),
             Kind::Marker(v) => polyline_hit(v, p, half * MARKER_FACTOR + tol),
             Kind::Number { at, arrow, label, label_ext, .. } => {
@@ -290,6 +370,10 @@ impl Item {
             }
             Kind::Censor { r, mode } => Kind::Censor { r: r.translate(d), mode: *mode },
             Kind::Spotlight(r) => Kind::Spotlight(r.translate(d)),
+            // (whole pixels: a piece is pixels)
+            Kind::Piece { at, bitmap } => Kind::Piece { at: ((at.0 + d.0).round(), (at.1 + d.1).round()), bitmap: bitmap.clone() },
+            Kind::Fill(r) => Kind::Fill(r.translate(d)),
+            Kind::Erase(v) => Kind::Erase(v.iter().map(|p| mv(*p)).collect()),
         };
         Item { kind, ..self.clone() }
     }
@@ -599,6 +683,12 @@ pub struct Doc {
     pub crop_draft: Option<FRect>,
     /// The text item being typed into.
     pub editing: Option<u32>,
+    /// The rectangle chosen with the area tool.
+    pub area: Option<FRect>,
+    /// The piece last copied or cut, and where it was taken from (or last pasted). Not part of the history.
+    pub clip: Option<(Arc<Bitmap>, PtF)>,
+    /// The colour the next eraser stroke gets: what surrounds the place where it starts.
+    pub erase_color: Color,
     /// The text item being edited was made by this edit (an empty one is dropped, and the history entry of its making with it).
     edit_fresh: bool,
     undo: Vec<Snap>,
@@ -624,6 +714,9 @@ impl Doc {
             draft: None,
             crop_draft: None,
             editing: None,
+            area: None,
+            clip: None,
+            erase_color: Color(255, 255, 255),
             edit_fresh: false,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -672,6 +765,7 @@ impl Doc {
         self.draft = None;
         self.crop_draft = None;
         self.editing = None;
+        self.area = None;
         self.edit_fresh = false;
         if self.selected.is_some_and(|id| !self.items.iter().any(|i| i.id == id)) {
             self.selected = None;
@@ -744,7 +838,8 @@ impl Doc {
     /// The item under `p`, the topmost.
     pub fn top_hit(&self, p: PtF) -> Option<u32> {
         let tol = self.tolerance();
-        self.items.iter().rev().find(|i| i.hit(p, tol)).map(|i| i.id)
+        // (a hole or an eraser stroke is not picked up, and neither is what lies under it)
+        self.items.iter().rev().find(|i| i.hit(p, tol)).filter(|i| !matches!(i.kind, Kind::Fill(_) | Kind::Erase(_))).map(|i| i.id)
     }
 
     /// The width a new item of the current tool gets.
@@ -754,6 +849,7 @@ impl Doc {
             Tool::Text => TEXT_PX[ix] * self.unit,
             Tool::Number => NUMBER_R[ix] * self.unit,
             Tool::Censor => [8.0, 14.0, 24.0][ix] * self.unit,
+            Tool::Eraser => [12.0, 28.0, 60.0][ix] * self.unit,
             _ => STROKES[ix] * self.unit,
         }
     }
@@ -761,7 +857,8 @@ impl Doc {
     fn make_item(&mut self, kind: Kind) -> Item {
         let id = self.next_id;
         self.next_id += 1;
-        Item { id, kind, color: self.color, width: self.new_width() }
+        let color = if matches!(kind, Kind::Erase(_)) { self.erase_color } else { self.color };
+        Item { id, kind, color, width: self.new_width() }
     }
 
     /// A new item with the current style, not yet in the list (for a draft). Ids come from the document so they stay unique.
@@ -794,13 +891,66 @@ impl Doc {
         true
     }
 
+    // ---- pieces of the picture
+
+    /// The selected item, when it is a piece: where it is and its pixels.
+    pub fn selected_piece(&self) -> Option<(Arc<Bitmap>, PtF)> {
+        match &self.item(self.selected?)?.kind {
+            Kind::Piece { at, bitmap } => Some((bitmap.clone(), *at)),
+            _ => None,
+        }
+    }
+
+    fn push_item(&mut self, kind: Kind, color: Color) -> u32 {
+        let mut item = self.make_item(kind);
+        item.color = color;
+        let id = item.id;
+        self.items.push(item);
+        id
+    }
+
+    /// The area is emptied: `fill` over it, one step.
+    pub fn clear_area(&mut self, r: FRect, fill: Color) {
+        self.finish_edit();
+        self.push_undo();
+        self.push_item(Kind::Fill(r), fill);
+        self.area = None;
+        self.selected = None;
+    }
+
+    /// The area becomes a piece that can be dragged, with `fill` left behind: one step. Returns the piece's id.
+    pub fn lift(&mut self, bitmap: Arc<Bitmap>, r: FRect, fill: Color) -> u32 {
+        self.clear_area(r, fill);
+        let id = self.push_item(Kind::Piece { at: (r.l, r.t), bitmap }, self.color);
+        self.selected = Some(id);
+        id
+    }
+
+    /// The copied piece is put on top, a little aside of where it came from, selected and with the select tool so it can be dragged.
+    pub fn paste(&mut self) -> bool {
+        let Some((bitmap, from)) = self.clip.clone() else { return false };
+        self.finish_edit();
+        let off = (16.0 * self.unit).round();
+        let sel = self.sel_f();
+        // (inside the snip; a piece larger than the snip keeps to its left and top)
+        let x = (from.0 + off).min(sel.r - bitmap.w as f32).max(sel.l);
+        let y = (from.1 + off).min(sel.b - bitmap.h as f32).max(sel.t);
+        self.push_undo();
+        let id = self.push_item(Kind::Piece { at: (x, y), bitmap: bitmap.clone() }, self.color);
+        self.clip = Some((bitmap, (x, y)));
+        self.area = None;
+        self.tool = Tool::Select;
+        self.selected = Some(id);
+        true
+    }
+
     /// Escape: finishes typing, else deselects. True when it did something (false: the snip itself is cancelled).
     pub fn escape(&mut self) -> bool {
         if self.editing.is_some() {
             self.finish_edit();
             return true;
         }
-        if self.draft.take().is_some() {
+        if self.draft.take().is_some() || self.area.take().is_some() {
             return true;
         }
         self.selected.take().is_some()
@@ -810,7 +960,7 @@ impl Doc {
     pub fn set_color(&mut self, c: Color) {
         self.color = c;
         if let Some(id) = self.selected
-            && self.item(id).is_some_and(|i| i.color != c)
+            && self.item(id).is_some_and(|i| i.color != c && !i.kind.covers())
         {
             self.push_undo();
             if let Some(i) = self.item_mut(id) {
@@ -823,7 +973,7 @@ impl Doc {
     pub fn set_size(&mut self, ix: usize) {
         self.size = ix.min(2);
         let Some(id) = self.selected else { return };
-        let Some(tool) = self.item(id).map(|i| tool_of(&i.kind)) else { return };
+        let Some(tool) = self.item(id).filter(|i| !matches!(i.kind, Kind::Piece { .. } | Kind::Fill(_))).map(|i| tool_of(&i.kind)) else { return };
         let saved = self.tool;
         self.tool = tool;
         let w = self.new_width();
@@ -985,6 +1135,8 @@ pub fn tool_of(k: &Kind) -> Tool {
         Kind::Number { .. } => Tool::Number,
         Kind::Censor { .. } => Tool::Censor,
         Kind::Spotlight(_) => Tool::Spotlight,
+        Kind::Piece { .. } | Kind::Fill(_) => Tool::Area,
+        Kind::Erase(_) => Tool::Eraser,
     }
 }
 
@@ -1005,11 +1157,11 @@ mod tests {
     #[test]
     fn the_tool_letters_are_the_ones_of_the_brief_and_unique() {
         let letters: String = Tool::ALL.iter().map(|t| t.letter()).collect();
-        assert_eq!(letters, "SALROTPMNBHCI");
+        assert_eq!(letters, "SXALROTPMNBEHCI");
         for t in Tool::ALL {
             assert_eq!(Tool::of_letter(t.letter().to_ascii_lowercase()), Some(t));
         }
-        assert_eq!(Tool::of_letter('x'), None);
+        assert_eq!(Tool::of_letter('q'), None);
     }
 
     #[test]

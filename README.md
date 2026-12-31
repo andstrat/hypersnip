@@ -23,8 +23,11 @@ are planned. It can already record short GIF clips (described below); longer rec
 
 * Annotate before copying: after a region (or window, or screen) is chosen it stays editable (handles, drag to move) and a bar
   appears beside it: select, arrow, line, rectangle, ellipse, text, pencil, marker, numbered marker, censor (pixelate / blur / solid),
-  spotlight, crop, colour picker; colours, three sizes, undo / redo, copy, save. Keys: A L R O T P M N B H C I S pick a tool,
+  spotlight, crop, colour picker; colours, three sizes, undo / redo, copy, save. Keys: X A L R O T P M N B E H C I S pick a tool,
   Ctrl+Z / Ctrl+Shift+Z, Ctrl+C, Ctrl+S, Enter (copy, or copy and save per the setting), Delete, Shift (straight lines, squares), Esc.
+  To rearrange the picture, drag an area with the cut-out tool (X) and drag it elsewhere, or Ctrl+X / Ctrl+C / Ctrl+V it (a
+  selected piece too; Delete empties the area). The eraser (E) brushes over picture and drawings, its size set by the three sizes.
+  Both leave the colour around the place, and everything stays inside the snip.
   The picture is drawn at the capture's real pixels. The overlay never takes the foreground, so the keys come from a keyboard hook
   that is on only while annotating (and lets everything through again if the program stops answering). Dead keys and input methods
   do not compose in the text tool.

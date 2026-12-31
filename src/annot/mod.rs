@@ -13,7 +13,7 @@
 //!
 //! HOW THE KEYS REACH IT. The overlay never takes the foreground (`shot/mod.rs`), so there is no focused window to send a key to. While
 //! a snip is being annotated the low-level keyboard hook that already took Escape, Tab and F (`snip::keys`) takes more: the keys that
-//! mean something here (tool letters, Enter, Delete, Backspace, Escape, Ctrl+Z / Y / C / S) and, while a text is being typed, every
+//! mean something here (tool letters, Enter, Delete, Backspace, Escape, Ctrl+Z / Y / C / S / X / V) and, while a text is being typed, every
 //! plain key, each reported with the characters it makes in the keyboard layout of the program the user was in (`ToUnicodeEx`, without
 //! changing the layout's dead-key state). The decision and the reasons are in `snip/keys.rs`.
 //!

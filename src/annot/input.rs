@@ -20,6 +20,12 @@ pub enum Command {
     Undo,
     Redo,
     Copy,
+    /// Ctrl+C while an area or a piece is chosen: that piece only.
+    CopyPiece,
+    /// Ctrl+X: the chosen area or piece.
+    Cut,
+    /// Ctrl+V: the piece last copied or cut.
+    Paste,
     Save,
     /// Enter: the snip's default action.
     Default,
@@ -47,6 +53,8 @@ pub fn command(k: &KeyInput, typing: bool) -> Option<Command> {
             Some('Z') => Some(Command::Undo),
             Some('Y') => Some(Command::Redo),
             Some('C') => Some(Command::Copy),
+            Some('X') if !typing => Some(Command::Cut),
+            Some('V') if !typing => Some(Command::Paste),
             Some('S') => Some(Command::Save),
             _ => None,
         };
@@ -86,7 +94,7 @@ mod tests {
         for (vk, tool) in [(0x41, Tool::Arrow), (0x4C, Tool::Line), (0x52, Tool::Rect), (0x4F, Tool::Ellipse), (0x54, Tool::Text), (0x50, Tool::Pencil), (0x4D, Tool::Marker)] {
             assert_eq!(command(&key(vk), false), Some(Command::Tool(tool)));
         }
-        for (vk, tool) in [(0x4E, Tool::Number), (0x42, Tool::Censor), (0x48, Tool::Spotlight), (0x43, Tool::Crop), (0x49, Tool::Picker), (0x53, Tool::Select)] {
+        for (vk, tool) in [(0x4E, Tool::Number), (0x42, Tool::Censor), (0x48, Tool::Spotlight), (0x43, Tool::Crop), (0x49, Tool::Picker), (0x53, Tool::Select), (0x58, Tool::Area), (0x45, Tool::Eraser)] {
             assert_eq!(command(&key(vk), false), Some(Command::Tool(tool)));
         }
         assert_eq!(command(&key(0x51), false), None, "Q is nothing");
@@ -112,7 +120,10 @@ mod tests {
         assert_eq!(command(&ctrl(0x59, false), false), Some(Command::Redo));
         assert_eq!(command(&ctrl(0x43, false), false), Some(Command::Copy));
         assert_eq!(command(&ctrl(0x53, false), false), Some(Command::Save));
-        assert_eq!(command(&ctrl(0x56, false), false), None, "Ctrl+V is not ours");
+        assert_eq!(command(&ctrl(0x58, false), false), Some(Command::Cut));
+        assert_eq!(command(&ctrl(0x56, false), false), Some(Command::Paste));
+        assert_eq!(command(&ctrl(0x56, false), true), None, "no pasting into a text");
+        assert_eq!(command(&ctrl(0x57, false), false), None, "Ctrl+W is not ours");
     }
 
     #[test]

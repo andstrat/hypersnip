@@ -102,6 +102,36 @@
   "en": "Censor"
  },
  {
+  "id": "589a6ba3",
+  "key": "Cut out an area",
+  "tr": "Cut out an area",
+  "en": "Cut out an area"
+ },
+ {
+  "id": "700b2b05",
+  "key": "Eraser",
+  "tr": "Eraser",
+  "en": "Eraser"
+ },
+ {
+  "id": "48bf9f46",
+  "key": "Cut the area (Ctrl+X)",
+  "tr": "Cut the area (Ctrl+X)",
+  "en": "Cut the area (Ctrl+X)"
+ },
+ {
+  "id": "e2b42aae",
+  "key": "Copy the area (Ctrl+C)",
+  "tr": "Copy the area (Ctrl+C)",
+  "en": "Copy the area (Ctrl+C)"
+ },
+ {
+  "id": "a481a94b",
+  "key": "Paste (Ctrl+V)",
+  "tr": "Paste (Ctrl+V)",
+  "en": "Paste (Ctrl+V)"
+ },
+ {
   "id": "6e3b9647",
   "key": "Spotlight",
   "tr": "Spotlight",

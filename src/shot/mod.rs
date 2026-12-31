@@ -52,6 +52,7 @@ mod finish;
 mod notice;
 mod ocr_view;
 mod overlay;
+mod pieces;
 mod pin;
 pub mod plan;
 mod recording;
@@ -808,6 +809,9 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
         let a = s.annot.as_mut()?;
         let r = match kind {
             Ptr::Down => {
+                if a.doc.tool == Tool::Eraser {
+                    a.pick_erase_color(&s.sources, p);
+                }
                 a.gesture.press(&mut a.doc, p, shift);
                 Done::Nothing
             }
@@ -815,10 +819,14 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
                 if !a.gesture.active() {
                     return None;
                 }
+                a.lift(&s.sources, p);
                 a.gesture.moved(&mut a.doc, p, shift);
                 Done::Nothing
             }
-            Ptr::Up => a.gesture.released(&mut a.doc, p, shift),
+            Ptr::Up => {
+                a.lift(&s.sources, p);
+                a.gesture.released(&mut a.doc, p, shift)
+            }
         };
         cx.notify();
         Some(r)
@@ -861,7 +869,12 @@ fn annot_after(cx: &mut App) {
 /// One key of the session, from the hook.
 fn annot_key(ev: input::KeyInput, cx: &mut App) {
     let typing = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).annot.as_ref().is_some_and(|a| a.doc.editing.is_some()));
-    if let Some(cmd) = input::command(&ev, typing) {
+    if let Some(mut cmd) = input::command(&ev, typing) {
+        // Ctrl+C means the chosen area or piece when there is one. The Copy button and Enter stay the whole snip.
+        let piece = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).annot.as_ref().is_some_and(|a| a.doc.area.is_some() || a.doc.selected_piece().is_some()));
+        if cmd == Command::Copy && !typing && piece {
+            cmd = Command::CopyPiece;
+        }
         annot_command(cmd, cx);
     }
 }
@@ -891,11 +904,15 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
     let mut cancel_it = false;
     state.update(cx, |s, cx| {
         let Some(a) = s.annot.as_mut() else { return };
+        if matches!(cmd, Command::CopyPiece | Command::Cut | Command::Paste | Command::Delete) {
+            a.gesture.abort(&mut a.doc);
+        }
         match cmd {
             Command::Tool(t) => {
                 a.doc.finish_edit();
                 a.gesture.abort(&mut a.doc);
                 a.doc.tool = t;
+                a.doc.area = None;
                 // (a drawing tool starts afresh: the colour and size it is given must not recolour the item last drawn)
                 if t != Tool::Select {
                     a.doc.selected = None;
@@ -909,8 +926,11 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
                 a.gesture.abort(&mut a.doc);
                 a.doc.redo();
             }
-            Command::Delete => {
-                a.doc.delete_selected();
+            Command::Delete => a.delete(&s.sources),
+            Command::CopyPiece => a.copy_piece(&s.sources),
+            Command::Cut => a.cut(&s.sources),
+            Command::Paste => {
+                a.doc.paste();
             }
             Command::Escape => {
                 // a drag in the air is dropped first, then the typing ends, then the selection goes, and only then the snip is cancelled
@@ -950,6 +970,9 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
         BarAction::Copy => annot_command(Command::Copy, cx),
         BarAction::Save => annot_command(Command::Save, cx),
         BarAction::SaveAs => finish_annot(Finish::SaveAs, cx),
+        BarAction::Cut => annot_command(Command::Cut, cx),
+        BarAction::CopyPiece => annot_command(Command::CopyPiece, cx),
+        BarAction::Paste => annot_command(Command::Paste, cx),
         BarAction::Close => cancel(cx),
         BarAction::Pin => pin_annot(cx),
         BarAction::Ocr => run_ocr_annot(cx),

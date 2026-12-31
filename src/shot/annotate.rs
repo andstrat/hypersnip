@@ -3,7 +3,8 @@
 //!
 //! WHAT IS DRAWN HOW. Shapes are paths and quads painted in a canvas (cheap, on the GPU, the same geometry the file gets, see
 //! `annot::model::arrow_shape`); text and the digits of numbered markers are ordinary text elements; the censors are small pictures
-//! made by the very code the file uses (`annot::censor`) and laid UNDER the shapes, like the export does. A censor that is being
+//! made by the very code the file uses (`annot::raster`). The order is the file's (`model::paint_order`): canvases, text and pictures
+//! take turns, so that a piece or an eraser stroke covers the text and the censors made before it. A censor that is being
 //! dragged or resized shows a plain frame instead of a picture: the picture is made when the button comes up (a blur of a big
 //! rectangle must not run on every mouse move).
 //!
@@ -15,9 +16,9 @@ use std::sync::Arc;
 use gpui_kit::*;
 
 use super::finish::Source;
-use crate::annot::censor;
 use crate::annot::gdi_text::FAMILY;
 use crate::annot::gesture::Gesture;
+use crate::annot::raster;
 use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Item, Kind, LINE_HEIGHT, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, handle_points};
 use crate::rect::Rect;
 use crate::snip::frame::crop_parts;
@@ -26,6 +27,8 @@ use crate::snip::geom::Monitor;
 /// What makes a censor's preview: when any of it changes the picture is made again.
 #[derive(Clone, Debug, PartialEq)]
 struct PatchKey {
+    /// What the censor acts on besides the captured screen: the items below it.
+    below: Vec<Item>,
     rect: Rect,
     mode: CensorMode,
     width: u32,
@@ -42,11 +45,19 @@ pub struct Annot {
     pub doc: Doc,
     pub gesture: Gesture,
     patches: HashMap<u32, Patch>,
+    /// The pictures of the pieces, by the bitmap's id; they live as long as the session (undo may bring any of them back).
+    pub(super) images: HashMap<u64, Arc<RenderImage>>,
 }
 
 impl Annot {
     pub fn new(sel: Rect, limit: Rect, unit: f32) -> Annot {
-        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new() }
+        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new() }
+    }
+
+    /// The bytes of a censor's preview.
+    #[cfg(test)]
+    pub(super) fn patch_bytes(&self, id: u32) -> Option<&[u8]> {
+        self.patches.get(&id)?.image.as_bytes(0)
     }
 
     /// Makes the previews of the censors that have none or a stale one, and forgets those of censors that are gone. Called when a
@@ -54,14 +65,17 @@ impl Annot {
     pub fn refresh_patches(&mut self, sources: &[Source]) {
         let ids: Vec<u32> = self.doc.items.iter().filter(|i| matches!(i.kind, Kind::Censor { .. })).map(|i| i.id).collect();
         self.patches.retain(|id, _| ids.contains(id));
-        for it in &self.doc.items {
+        let order = model::paint_order(&self.doc.items);
+        for (ix, it) in order.iter().enumerate() {
             let Kind::Censor { r, mode } = &it.kind else { continue };
             let rect = r.to_rect(&self.doc.limit);
-            let key = PatchKey { rect, mode: *mode, width: it.width.to_bits(), color: it.color };
+            // (the dim of the spotlights is painted over everything by the overlay, so it is not in the picture)
+            let below: Vec<Item> = order[..ix].iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).map(|i| (*i).clone()).collect();
+            let key = PatchKey { below, rect, mode: *mode, width: it.width.to_bits(), color: it.color };
             if self.patches.get(&it.id).is_some_and(|p| p.key == key) {
                 continue;
             }
-            match make_patch(sources, &key, it.width) {
+            match make_patch(sources, &key, it) {
                 Some(image) => {
                     self.patches.insert(it.id, Patch { key, image });
                 }
@@ -73,11 +87,15 @@ impl Annot {
     }
 }
 
-fn make_patch(sources: &[Source], key: &PatchKey, strength: f32) -> Option<Arc<RenderImage>> {
+fn make_patch(sources: &[Source], key: &PatchKey, censor: &Item) -> Option<Arc<RenderImage>> {
     let parts: Vec<_> = sources.iter().map(Source::part).collect();
     let mut f = crop_parts(&parts, key.rect)?;
+    let mut items = key.below.clone();
+    items.push(censor.clone());
+    if !raster::render(&mut f, (key.rect.left, key.rect.top), &items, false) {
+        return None;
+    }
     let (w, h) = (f.width, f.height);
-    censor::apply(&mut f.bgra, w, h, Rect::new(0, 0, w as i32, h as i32), key.mode, strength, key.color);
     let buf = image::RgbaImage::from_raw(w, h, f.bgra)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
@@ -102,16 +120,11 @@ fn lrect(m: &Monitor, r: FRect) -> Bounds<Pixels> {
 struct Paintable {
     m: Monitor,
     sel: Rect,
-    items: Vec<Item>,
-    draft: Option<Item>,
     crop: Option<FRect>,
+    area: Option<FRect>,
     selected: Option<Item>,
-    editing: Option<u32>,
     accent: Hsla,
     unit: f32,
-    /// The ids of the censors whose preview is on show (the others are drawn as a frame).
-    patched: Vec<u32>,
-    connect_steps: bool,
 }
 
 /// The layer for the overlay of monitor `m`: censor previews, shapes, text, the selected item's frame, and the handles of the snip.
@@ -120,42 +133,71 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
     let s = if m.scale > 0.0 { m.scale } else { 1.0 };
     let sel_l = lrect(&m, doc.sel_f());
     let (sx, sy, sw, sh) = (f32::from(sel_l.origin.x), f32::from(sel_l.origin.y), f32::from(sel_l.size.width), f32::from(sel_l.size.height));
-    let frame = Paintable {
-        m,
-        sel: doc.sel,
-        items: doc.items.clone(),
-        draft: doc.draft.clone(),
-        crop: doc.crop_draft,
-        selected: doc.selected.and_then(|id| doc.item(id)).cloned(),
-        editing: doc.editing,
-        accent,
-        unit: doc.unit,
-        patched: a.patches.keys().copied().collect(),
-        connect_steps: doc.connect_steps,
-    };
+    let top = Paintable { m, sel: doc.sel, crop: doc.crop_draft, area: doc.area, selected: doc.selected.and_then(|id| doc.item(id)).cloned(), accent, unit: doc.unit };
     // the clipped space: children are placed in WINDOW coordinates, the clip moves them back
     let mut inner = div().absolute().left(px(-sx)).top(px(-sy)).w(px(win_w)).h(px(win_h));
-    // 1. the censors' pictures, under everything else
-    for it in &doc.items {
-        if let (Kind::Censor { .. }, Some(p)) = (&it.kind, a.patches.get(&it.id)) {
-            // (the picture is of `key.rect`; a part of it beyond the snip's edge is cut by the clip, so it is drawn whole)
-            let b = lrect(&m, FRect::of(p.key.rect));
-            inner = inner.child(img(p.image.clone()).absolute().left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height).object_fit(ObjectFit::Fill));
-        }
+    let canvas_of = |f: Box<dyn FnOnce(&mut Window)>| canvas(|_, _, _| (), move |_, _, window, _| f(window)).absolute().left_0().top_0().w(px(win_w)).h(px(win_h));
+    let picture = |image: &Arc<RenderImage>, r: FRect| {
+        let b = lrect(&m, r);
+        img(image.clone()).absolute().left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height).object_fit(ObjectFit::Fill)
+    };
+
+    let order = model::paint_order(doc.items.iter().chain(doc.draft.iter()));
+    let holes: Vec<FRect> = order.iter().filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(*r) } else { None }).collect();
+    // All spotlights are one dim (what is outside every one of them), at the same place in the order as in the file.
+    let dim_at = model::dim_at(&order);
+    let connect_at = model::connectors_at(&order);
+    // what goes on the next canvas and the text elements over it
+    let mut run: Vec<Op> = Vec::new();
+    let mut texts: Vec<Div> = Vec::new();
+    macro_rules! flush {
+        () => {
+            if !run.is_empty() {
+                let ops = std::mem::take(&mut run);
+                let sel = doc.sel;
+                inner = inner.child(canvas_of(Box::new(move |window| paint_ops(&ops, m, sel, accent, window))));
+            }
+            for t in texts.drain(..) {
+                inner = inner.child(t);
+            }
+        };
     }
-    // 2. shapes, dims and handles on a canvas
-    inner = inner.child(canvas(|_, _, _| (), move |bounds, _, window, _| paint(&frame, bounds, window)).absolute().left_0().top_0().w(px(win_w)).h(px(win_h)));
-    // 3. text and the digits of the markers (text elements)
-    let items = doc.items.iter().chain(doc.draft.iter());
-    for it in items {
+    for ix in 0..=order.len() {
+        if doc.connect_steps && connect_at == Some(ix) {
+            run.push(Op::Connectors(order.iter().map(|i| (*i).clone()).collect()));
+        }
+        if dim_at == Some(ix) {
+            // (over the text made before it too)
+            flush!();
+            run.push(Op::Dim(holes.clone()));
+        }
+        let Some(it) = order.get(ix).copied() else { break };
+        // a picture, or what covers: the text made before it goes under it
+        if it.kind.covers() && !texts.is_empty() {
+            flush!();
+        }
         match &it.kind {
+            Kind::Piece { at, bitmap } => {
+                flush!();
+                if let Some(image) = a.images.get(&bitmap.id) {
+                    inner = inner.child(picture(image, FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 }));
+                }
+            }
+            Kind::Censor { .. } => match a.patches.get(&it.id) {
+                Some(p) => {
+                    flush!();
+                    // (the picture is of `key.rect`; a part of it beyond the snip's edge is cut by the clip, so it is drawn whole)
+                    inner = inner.child(picture(&p.image, FRect::of(p.key.rect)));
+                }
+                None => run.push(Op::Item { item: it.clone(), editing: false }),
+            },
             Kind::Text { at, text, .. } => {
                 let editing = doc.editing == Some(it.id);
                 let at = lp(&m, *at);
                 let em = it.width / s;
                 // (the caret is only on the screen)
                 let shown = if editing { format!("{text}|") } else { text.clone() };
-                inner = inner.child(
+                texts.push(
                     div()
                         .absolute()
                         .left(at.x)
@@ -171,9 +213,10 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
             }
             Kind::Number { at, n, label, label_ext, .. } => {
                 let editing = doc.editing == Some(it.id);
+                run.push(Op::Item { item: it.clone(), editing });
                 let c = lp(&m, *at);
                 let r = it.width / s;
-                inner = inner.child(
+                texts.push(
                     div()
                         .absolute()
                         .left(c.x - px(r))
@@ -192,7 +235,7 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
                     let lx = lp(&m, (at.0 + it.width + it.width * 0.35, at.1)).x;
                     let font = model::step_label_font(it.width) / s;
                     let shown = if editing { format!("{label}|") } else { label.clone() };
-                    inner = inner.child(
+                    texts.push(
                         div()
                             .absolute()
                             .left(lx)
@@ -209,9 +252,11 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
                     );
                 }
             }
-            _ => {}
+            _ => run.push(Op::Item { item: it.clone(), editing: false }),
         }
     }
+    flush!();
+    inner = inner.child(canvas_of(Box::new(move |window| paint_top(&top, window))));
     div().absolute().left(px(sx)).top(px(sy)).w(px(sw)).h(px(sh)).overflow_hidden().child(inner)
 }
 
@@ -233,50 +278,65 @@ fn path_of(points: &[Point<Pixels>], closed: bool, width: f32) -> Option<Path> {
     b.build().ok()
 }
 
-fn paint(f: &Paintable, _bounds: Bounds<Pixels>, window: &mut Window) {
-    let m = f.m;
+/// One thing a canvas of the layer paints.
+enum Op {
+    /// The connector arrows between the numbered markers (all items are given: the markers are picked out of them).
+    Connectors(Vec<Item>),
+    /// The spotlights' dim, around these holes.
+    Dim(Vec<FRect>),
+    Item { item: Item, editing: bool },
+}
+
+fn paint_ops(ops: &[Op], m: Monitor, sel: Rect, accent: Hsla, window: &mut Window) {
     let s = if m.scale > 0.0 { m.scale } else { 1.0 };
+    let sel = FRect::of(sel);
+    window.with_content_mask(Some(ContentMask { bounds: lrect(&m, sel) }), |window| {
+        for op in ops {
+            match op {
+                Op::Connectors(all) => {
+                    for (start, end, color, w) in model::step_connectors(all) {
+                        let col = hsla_of(color, 1.0);
+                        let shape = model::arrow_shape(start, end, w);
+                        let lw = w / s;
+                        for (d0, d1) in model::dashed_segments(start, shape.shaft_end, w * 3.0, w * 2.0) {
+                            if let Some(p) = path_of(&[lp(&m, d0), lp(&m, d1)], false, lw) {
+                                window.paint_path(p, col);
+                            }
+                        }
+                        let mut pb = PathBuilder::fill();
+                        pb.add_polygon(&[lp(&m, shape.tip), lp(&m, shape.left), lp(&m, shape.right)], true);
+                        if let Ok(p) = pb.build() {
+                            window.paint_path(p, col);
+                        }
+                    }
+                }
+                Op::Dim(holes) => {
+                    for piece in model::subtract_rects(sel, holes) {
+                        window.paint_quad(fill(lrect(&m, piece), hsla(0., 0., 0., SPOTLIGHT_DIM)));
+                    }
+                }
+                Op::Item { item, editing } => paint_item(item, &m, s, *editing, accent, window),
+            }
+        }
+    });
+}
+
+/// What lies over every item: the snip's outline, the crop and area rectangles and the selected item's frame.
+fn paint_top(f: &Paintable, window: &mut Window) {
+    let m = f.m;
     let sel = FRect::of(f.sel);
     let sel_b = lrect(&m, sel);
     // the outline of the snip: painted whole (the window cuts what lies on another monitor)
     window.paint_quad(outline(sel_b, f.accent, BorderStyle::Solid));
     window.with_content_mask(Some(ContentMask { bounds: sel_b }), |window| {
-        if f.connect_steps {
-            let all: Vec<Item> = f.items.iter().chain(f.draft.iter()).cloned().collect();
-            for (start, end, color, w) in model::step_connectors(&all) {
-                let col = hsla_of(color, 1.0);
-                let shape = model::arrow_shape(start, end, w);
-                let lw = w / s;
-                for (d0, d1) in model::dashed_segments(start, shape.shaft_end, w * 3.0, w * 2.0) {
-                    if let Some(p) = path_of(&[lp(&m, d0), lp(&m, d1)], false, lw) {
-                        window.paint_path(p, col);
-                    }
-                }
-                let mut pb = PathBuilder::fill();
-                pb.add_polygon(&[lp(&m, shape.tip), lp(&m, shape.left), lp(&m, shape.right)], true);
-                if let Ok(p) = pb.build() {
-                    window.paint_path(p, col);
-                }
-            }
-        }
-        // The dim of the spotlights goes where the lowest spotlight is in the z-order, as in the file: what was drawn before it is
-        // dimmed with the picture, what was drawn after it is not. All spotlights are one dim (what is outside every one of them).
-        let holes: Vec<FRect> = f.items.iter().chain(f.draft.iter()).filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(*r) } else { None }).collect();
-        let mut dimmed = holes.is_empty();
-        for it in f.items.iter().chain(f.draft.iter()) {
-            if !dimmed && matches!(it.kind, Kind::Spotlight(_)) {
-                dimmed = true;
-                for piece in model::subtract_rects(sel, &holes) {
-                    window.paint_quad(fill(lrect(&m, piece), hsla(0., 0., 0., SPOTLIGHT_DIM)));
-                }
-            }
-            paint_item(it, &f.m, s, f.patched.contains(&it.id), f.editing == Some(it.id), f.accent, window);
-        }
         if let Some(c) = f.crop {
             for piece in model::subtract_rects(sel, &[c]) {
                 window.paint_quad(fill(lrect(&m, piece), hsla(0., 0., 0., 0.55)));
             }
             window.paint_quad(outline(lrect(&m, c), f.accent, BorderStyle::Dashed));
+        }
+        if let Some(r) = f.area {
+            window.paint_quad(outline(lrect(&m, r), f.accent, BorderStyle::Dashed));
         }
         if let Some(it) = &f.selected {
             let b = lrect(&m, it.bounds().inflate(3.0 * f.unit));
@@ -290,7 +350,7 @@ fn paint(f: &Paintable, _bounds: Bounds<Pixels>, window: &mut Window) {
     });
 }
 
-fn paint_item(it: &Item, m: &Monitor, s: f32, patched: bool, editing: bool, accent: Hsla, window: &mut Window) {
+fn paint_item(it: &Item, m: &Monitor, s: f32, editing: bool, accent: Hsla, window: &mut Window) {
     let col = hsla_of(it.color, 1.0);
     let w = it.width / s;
     match &it.kind {
@@ -357,14 +417,16 @@ fn paint_item(it: &Item, m: &Monitor, s: f32, patched: bool, editing: bool, acce
                 window.paint_quad(fill(Bounds::new(point(c.x - r, c.y - r), size(r * 2.0, r * 2.0)), col).corner_radii(r));
             }
         }
+        // (only one with no picture yet comes here: while it is dragged, a frame; the picture is made when the button comes up)
         Kind::Censor { r, .. } => {
-            if !patched {
-                // while it is dragged: a frame (the picture is made when the button comes up)
-                let b = lrect(m, *r);
-                window.paint_quad(fill(b, hsla(0., 0., 0., 0.35)));
-                window.paint_quad(outline(b, accent, BorderStyle::Dashed));
-            }
+            let b = lrect(m, *r);
+            window.paint_quad(fill(b, hsla(0., 0., 0., 0.35)));
+            window.paint_quad(outline(b, accent, BorderStyle::Dashed));
         }
+        Kind::Fill(r) => window.paint_quad(fill(lrect(m, *r), col)),
+        Kind::Erase(v) => freehand(window, m, v, w, col),
+        // (a picture element of the layer, not paint)
+        Kind::Piece { .. } => {}
         Kind::Spotlight(r) => {
             // (its dim is painted for all of them together; the frame shows where this one is)
             window.paint_quad(outline(lrect(m, *r), hsla(0., 0., 1., 0.7), BorderStyle::Dashed));

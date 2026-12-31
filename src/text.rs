@@ -234,6 +234,7 @@ pub fn seconds_short(n: u8) -> String {
 pub fn tool_name(tool: Tool) -> &'static str {
     match tool {
         Tool::Select => t!("Select"),
+        Tool::Area => t!("Cut out an area"),
         Tool::Arrow => t!("Arrow"),
         Tool::Line => t!("Line"),
         Tool::Rect => t!("Rectangle"),
@@ -243,10 +244,20 @@ pub fn tool_name(tool: Tool) -> &'static str {
         Tool::Marker => t!("Marker"),
         Tool::Number => t!("Numbered marker"),
         Tool::Censor => t!("Censor"),
+        Tool::Eraser => t!("Eraser"),
         Tool::Spotlight => t!("Spotlight"),
         Tool::Crop => t!("Crop"),
         Tool::Picker => t!("Pick a colour"),
     }
+}
+pub fn cut_tip() -> &'static str {
+    t!("Cut the area (Ctrl+X)")
+}
+pub fn copy_piece_tip() -> &'static str {
+    t!("Copy the area (Ctrl+C)")
+}
+pub fn paste_tip() -> &'static str {
+    t!("Paste (Ctrl+V)")
 }
 /// "Arrow (A)": the tool's name and the key that picks it.
 pub fn tool_tip(tool: Tool) -> String {

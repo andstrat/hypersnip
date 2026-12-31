@@ -5,7 +5,9 @@
 //! History: a drag that changes something is ONE step, taken at the first real movement (a click on an item that moves nothing is not a
 //! step), and an item that is drawn is one step when the button comes up.
 
-use super::model::{Doc, FRect, Grip, Handle, Item, Kind, PtF, Tool, constrain_line, constrain_square, resize_rect};
+use std::sync::Arc;
+
+use super::model::{Bitmap, Color, Doc, FRect, Grip, Handle, Item, Kind, PtF, Tool, constrain_line, constrain_square, resize_rect};
 use crate::rect::Rect;
 
 #[derive(Clone, Debug)]
@@ -15,6 +17,10 @@ enum Drag {
     Draw { start: PtF },
     /// The crop tool's rectangle.
     Crop { start: PtF },
+    /// The area tool's rectangle.
+    Area { start: PtF },
+    /// A press inside the area: the first real movement lifts it (the pixels are the overlay's, see [`Gesture::wants_lift`]).
+    Lift { from: PtF },
     MoveItem { id: u32, from: PtF, orig: Item, pushed: bool, was_selected: bool },
     GripItem { id: u32, grip: Grip, orig: Item, pushed: bool },
     ResizeSel { h: Handle, orig: Rect, pushed: bool },
@@ -68,6 +74,8 @@ impl Gesture {
         }
         // the handles of the snip's rectangle come first, whatever the tool
         if let Some(h) = d.sel_handle_at(p) {
+            // (an area would no longer fit a resized snip)
+            d.area = None;
             self.drag = Drag::ResizeSel { h, orig: d.sel, pushed: false };
             return;
         }
@@ -93,6 +101,22 @@ impl Gesture {
                 }
             }
             _ if !inside => self.drag = Drag::Idle,
+            Tool::Area => {
+                if d.area.is_some_and(|r| r.contains(p)) {
+                    self.drag = Drag::Lift { from: p };
+                    return;
+                }
+                // the piece that was just moved can be moved again; anywhere else starts a new area
+                let again = d.selected.filter(|id| d.top_hit(p) == Some(*id)).and_then(|id| d.item(id)).filter(|i| matches!(i.kind, Kind::Piece { .. })).cloned();
+                d.area = None;
+                match again {
+                    Some(orig) => self.drag = Drag::MoveItem { id: orig.id, from: p, orig, pushed: false, was_selected: false },
+                    None => {
+                        d.selected = None;
+                        self.drag = Drag::Area { start: p };
+                    }
+                }
+            }
             Tool::Text => {
                 let hit = d.top_hit(p).filter(|id| matches!(d.item(*id).map(|i| &i.kind), Some(Kind::Text { .. })));
                 match hit {
@@ -113,7 +137,7 @@ impl Gesture {
                 d.crop_draft = Some(FRect::from_pts(p, p));
                 self.drag = Drag::Crop { start: p };
             }
-            Tool::Arrow | Tool::Line | Tool::Rect | Tool::Ellipse | Tool::Pencil | Tool::Marker | Tool::Censor | Tool::Spotlight => {
+            Tool::Arrow | Tool::Line | Tool::Rect | Tool::Ellipse | Tool::Pencil | Tool::Marker | Tool::Censor | Tool::Eraser | Tool::Spotlight => {
                 let kind = match d.tool {
                     Tool::Arrow => Kind::Arrow { a: p, b: p },
                     Tool::Line => Kind::Line { a: p, b: p },
@@ -121,6 +145,7 @@ impl Gesture {
                     Tool::Ellipse => Kind::Ellipse(FRect::from_pts(p, p)),
                     Tool::Pencil => Kind::Pencil(vec![p]),
                     Tool::Marker => Kind::Marker(vec![p]),
+                    Tool::Eraser => Kind::Erase(vec![p]),
                     Tool::Censor => Kind::Censor { r: FRect::from_pts(p, p), mode: d.censor },
                     _ => Kind::Spotlight(FRect::from_pts(p, p)),
                 };
@@ -130,10 +155,33 @@ impl Gesture {
         }
     }
 
+    /// The area a movement to `p` is about to lift: the overlay takes its pixels and calls [`Gesture::lift`] before [`Gesture::moved`].
+    pub fn wants_lift(&self, d: &Doc, p: PtF) -> Option<FRect> {
+        match self.drag {
+            Drag::Lift { from } if dist(p, from) >= CLICK_PX * d.unit => d.area,
+            _ => None,
+        }
+    }
+
+    /// The area became a piece: the drag goes on with it.
+    pub fn lift(&mut self, d: &mut Doc, bitmap: Arc<Bitmap>, fill: Color) {
+        let (Drag::Lift { from }, Some(r)) = (&self.drag, d.area) else { return };
+        let from = *from;
+        let id = d.lift(bitmap, r, fill);
+        let orig = d.item(id).cloned().expect("the lifted piece exists");
+        self.drag = Drag::MoveItem { id, from, orig, pushed: true, was_selected: false };
+    }
+
     pub fn moved(&mut self, d: &mut Doc, p: PtF, shift: bool) {
         let unit = d.unit;
         match self.drag.clone() {
-            Drag::Idle | Drag::Pick => {}
+            Drag::Idle | Drag::Pick | Drag::Lift { .. } => {}
+            Drag::Area { start } => {
+                let p = clamp_into(p, &d.sel);
+                let end = if shift { clamp_into(constrain_square(start, p), &d.sel) } else { p };
+                let r = FRect::from_pts((start.0.round(), start.1.round()), (end.0.round(), end.1.round()));
+                d.area = (r.width() >= CLICK_PX * unit && r.height() >= CLICK_PX * unit).then_some(r);
+            }
             Drag::Draw { start } => {
                 let p = clamp_into(p, &d.sel);
                 let Some(draft) = d.draft.as_mut() else { return };
@@ -142,7 +190,7 @@ impl Gesture {
                     Kind::Arrow { b, .. } | Kind::Line { b, .. } => *b = if shift { constrain_line(start, p) } else { p },
                     Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) => *r = boxed(p),
                     Kind::Censor { r, .. } => *r = boxed(p),
-                    Kind::Pencil(v) | Kind::Marker(v) => {
+                    Kind::Pencil(v) | Kind::Marker(v) | Kind::Erase(v) => {
                         if shift {
                             *v = vec![start, constrain_line(start, p)];
                         } else if v.last().is_none_or(|l| dist(*l, p) >= unit) {
@@ -169,6 +217,15 @@ impl Gesture {
                     d.push_undo();
                     self.drag = Drag::MoveItem { id, from, orig: orig.clone(), pushed: true, was_selected: false };
                 }
+                let delta = match &orig.kind {
+                    // a piece stays inside the snip (one larger than the snip moves freely)
+                    Kind::Piece { .. } => {
+                        let (b, sel) = (orig.bounds(), d.sel_f());
+                        let keep = |v: f32, lo: f32, hi: f32| if lo <= hi { v.clamp(lo, hi) } else { v };
+                        (keep(delta.0, sel.l - b.l, sel.r - b.r), keep(delta.1, sel.t - b.t, sel.b - b.b))
+                    }
+                    _ => delta,
+                };
                 d.replace_item(id, orig.moved(delta));
             }
             Drag::GripItem { id, grip, orig, pushed } => {
@@ -211,6 +268,7 @@ impl Gesture {
         match drag {
             Drag::Idle => Done::Nothing,
             Drag::Pick => Done::Pick(p),
+            Drag::Area { .. } | Drag::Lift { .. } => Done::Nothing,
             Drag::Draw { .. } => {
                 let Some(item) = d.draft.take() else { return Done::Nothing };
                 if big_enough(&item, unit) {
@@ -258,6 +316,7 @@ fn big_enough(it: &Item, unit: f32) -> bool {
         Kind::Arrow { a, b } | Kind::Line { a, b } => dist(*a, *b) >= min,
         Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) | Kind::Censor { r, .. } => r.width() >= min && r.height() >= min,
         Kind::Pencil(v) | Kind::Marker(v) => v.len() >= 2,
+        // (a click of the eraser rubs out a dot)
         _ => true,
     }
 }

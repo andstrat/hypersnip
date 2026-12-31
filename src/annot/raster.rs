@@ -38,59 +38,69 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
     let local = |p: PtF| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
     let local_rect = |r: &FRect| FRect { l: r.l - origin.0 as f32, t: r.t - origin.1 as f32, r: r.r - origin.0 as f32, b: r.b - origin.1 as f32 };
 
-    // 1. the censors, on the captured pixels
-    for it in items {
-        if let Kind::Censor { r, mode } = &it.kind {
-            let px = local_rect(r).to_rect(&Rect::new(0, 0, w as i32, h as i32));
-            censor::apply(&mut frame.bgra, w, h, px, *mode, it.width, it.color);
-        }
-    }
-
-    // 2. the rest, on a pixmap of the picture
+    // the picture as a pixmap, then everything in the order of [`model::paint_order`]
     let Some(mut pm) = Pixmap::new(w, h) else { return false };
     for (d, s) in pm.data_mut().chunks_exact_mut(4).zip(frame.bgra.chunks_exact(4)) {
         d.copy_from_slice(&[s[2], s[1], s[0], 255]);
     }
-    let first_spot = items.iter().position(|i| matches!(i.kind, Kind::Spotlight(_)));
+    let order = model::paint_order(items);
+    let dim_at = model::dim_at(&order);
+    let connect_at = model::connectors_at(&order);
     let whole = FRect { l: 0.0, t: 0.0, r: w as f32, b: h as f32 };
-    if connect_steps {
-        for (start, end, color, sw) in model::step_connectors(items) {
-            let (start, end) = (local(start), local(end));
-            let shape = model::arrow_shape(start, end, sw);
-            let p = paint(color, 1.0, true);
-            let st = stroke(sw, LineCap::Round, LineJoin::Round);
-            for (d0, d1) in model::dashed_segments(start, shape.shaft_end, sw * 3.0, sw * 2.0) {
-                let mut pb = PathBuilder::new();
-                pb.move_to(d0.0, d0.1);
-                pb.line_to(d1.0, d1.1);
-                if let Some(path) = pb.finish() {
-                    pm.stroke_path(&path, &p, &st, Transform::identity(), None);
-                }
-            }
-            let mut hb = PathBuilder::new();
-            hb.move_to(shape.tip.0, shape.tip.1);
-            hb.line_to(shape.left.0, shape.left.1);
-            hb.line_to(shape.right.0, shape.right.1);
-            hb.close();
-            if let Some(path) = hb.finish() {
-                pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
-            }
-        }
-    }
-    for (ix, it) in items.iter().enumerate() {
-        match &it.kind {
-            Kind::Censor { .. } => {}
-            Kind::Spotlight(_) => {
-                if first_spot == Some(ix) {
-                    let holes: Vec<FRect> = items.iter().filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(local_rect(r)) } else { None }).collect();
-                    let p = paint(Color(0, 0, 0), SPOTLIGHT_DIM, false);
-                    for piece in model::subtract_rects(whole, &holes) {
-                        if let Some(r) = tiny_skia::Rect::from_ltrb(piece.l, piece.t, piece.r, piece.b) {
-                            pm.fill_rect(r, &p, Transform::identity(), None);
-                        }
+    // (one more turn than there are items: the dim or the connectors may go after the last)
+    for ix in 0..=order.len() {
+        if connect_steps && connect_at == Some(ix) {
+            for (start, end, color, sw) in model::step_connectors(items) {
+                let (start, end) = (local(start), local(end));
+                let shape = model::arrow_shape(start, end, sw);
+                let p = paint(color, 1.0, true);
+                let st = stroke(sw, LineCap::Round, LineJoin::Round);
+                for (d0, d1) in model::dashed_segments(start, shape.shaft_end, sw * 3.0, sw * 2.0) {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(d0.0, d0.1);
+                    pb.line_to(d1.0, d1.1);
+                    if let Some(path) = pb.finish() {
+                        pm.stroke_path(&path, &p, &st, Transform::identity(), None);
                     }
                 }
+                let mut hb = PathBuilder::new();
+                hb.move_to(shape.tip.0, shape.tip.1);
+                hb.line_to(shape.left.0, shape.left.1);
+                hb.line_to(shape.right.0, shape.right.1);
+                hb.close();
+                if let Some(path) = hb.finish() {
+                    pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+                }
             }
+        }
+        if dim_at == Some(ix) {
+            let holes: Vec<FRect> = items.iter().filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(local_rect(r)) } else { None }).collect();
+            let p = paint(Color(0, 0, 0), SPOTLIGHT_DIM, false);
+            for piece in model::subtract_rects(whole, &holes) {
+                if let Some(r) = tiny_skia::Rect::from_ltrb(piece.l, piece.t, piece.r, piece.b) {
+                    pm.fill_rect(r, &p, Transform::identity(), None);
+                }
+            }
+        }
+        let Some(it) = order.get(ix).copied() else { break };
+        match &it.kind {
+            Kind::Spotlight(_) => {}
+            Kind::Censor { r, mode } => {
+                // (the pixmap is R G B A and the censor works on B G R A: only the solid block's colour can tell, so it is swapped)
+                let px = local_rect(r).to_rect(&Rect::new(0, 0, w as i32, h as i32));
+                censor::apply(pm.data_mut(), w, h, px, *mode, it.width, Color(it.color.2, it.color.1, it.color.0));
+            }
+            Kind::Piece { at, bitmap } => {
+                let at = local(*at);
+                blit(&mut pm, bitmap, (at.0.round() as i32, at.1.round() as i32));
+            }
+            Kind::Fill(r) => {
+                let r = local_rect(r);
+                if let Some(rect) = tiny_skia::Rect::from_ltrb(r.l, r.t, r.r, r.b) {
+                    pm.fill_rect(rect, &paint(it.color, 1.0, false), Transform::identity(), None);
+                }
+            }
+            Kind::Erase(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width, &paint(it.color, 1.0, true)),
             Kind::Line { a, b } => {
                 let (a, b) = (local(*a), local(*b));
                 let mut pb = PathBuilder::new();
@@ -206,6 +216,23 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
         d.copy_from_slice(&[s[2], s[1], s[0], 255]);
     }
     true
+}
+
+/// A piece's pixels copied with its top-left at `at`, cut to the pixmap.
+fn blit(pm: &mut Pixmap, b: &model::Bitmap, at: (i32, i32)) {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let data = pm.data_mut();
+    for y in 0..b.h as i32 {
+        for x in 0..b.w as i32 {
+            let (dx, dy) = (at.0 + x, at.1 + y);
+            if dx < 0 || dy < 0 || dx >= pw || dy >= ph {
+                continue;
+            }
+            let s = (y as usize * b.w as usize + x as usize) * 4;
+            let d = (dy as usize * pw as usize + dx as usize) * 4;
+            data[d..d + 4].copy_from_slice(&[b.bgra[s + 2], b.bgra[s + 1], b.bgra[s], 255]);
+        }
+    }
 }
 
 /// A freehand line: a smooth curve through the middle of each segment (the points of a fast stroke are far apart; straight pieces would
