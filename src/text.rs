@@ -72,6 +72,61 @@ pub fn settings_title() -> &'static str {
 pub fn save_folder() -> &'static str {
     t!("Save folder")
 }
+pub fn sub_folders() -> &'static str {
+    t!("Sort into sub folders")
+}
+pub fn sub_folders_hint() -> &'static str {
+    t!("Saved snips and GIFs go into a folder inside the save folder, named by a pattern")
+}
+pub fn sub_folder_pattern() -> &'static str {
+    t!("Sub folder pattern")
+}
+pub fn insert() -> &'static str {
+    t!("Insert")
+}
+pub fn date_and_time() -> &'static str {
+    t!("Date and time")
+}
+pub fn incremental() -> &'static str {
+    t!("Incremental")
+}
+pub fn random() -> &'static str {
+    t!("Random")
+}
+pub fn computer() -> &'static str {
+    t!("Computer")
+}
+/// What a part of the sub folder pattern stands for, in the insert menu.
+pub fn pattern_part(token: &str) -> &'static str {
+    match token {
+        "%y" => t!("Year"),
+        "%yy" => t!("Year (2 digits)"),
+        "%mo" => t!("Month"),
+        "%mon" => t!("Month name (local language)"),
+        "%mon2" => t!("Month name (English)"),
+        "%w" => t!("Day name (local language)"),
+        "%w2" => t!("Day name (English)"),
+        "%wy" => t!("Week of year"),
+        "%d" => t!("Day"),
+        "%h" => t!("Hour"),
+        "%mi" => t!("Minute"),
+        "%s" => t!("Second"),
+        "%pm" => t!("AM or PM"),
+        "%i" => t!("Running number (%i{4} gives 0042)"),
+        "%ia" => t!("Running number with letters"),
+        "%ix" => t!("Running number, hexadecimal"),
+        "%rn" => t!("Random digit (%rn{4} gives four)"),
+        "%ra" => t!("Random letter or digit"),
+        "%rx" => t!("Random hexadecimal digit"),
+        "%guid" => t!("Random identifier (GUID)"),
+        "%cn" => t!("Computer name"),
+        "%un" => t!("User name"),
+        _ => "",
+    }
+}
+pub fn example_folder(folder: &str) -> String {
+    fill(t!("Example: {folder}"), &[("folder", folder)])
+}
 pub fn save_folder_hint() -> &'static str {
     t!("Empty: the Screenshots folder in Pictures")
 }

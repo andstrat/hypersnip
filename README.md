@@ -21,6 +21,8 @@ are planned. It can already record short GIF clips (described below); longer rec
   activator registered for it (`HKCU\Software\Classes\CLSID\{D69668B0-B015-4375-87AF-A75F08D825E3}`, `hypersnip.exe
   --toast-activated`). The last 20 snips are kept for that in `%TEMP%\HyperSnip\snips`.
 
+* Sub folders: Settings can sort saved snips and GIFs into folders inside the save folder by a pattern such as `%y-%mo` or
+  `%y\%mon` (date and time, running number, random, computer and user name; an Insert menu lists them). Off by default.
 * Annotate before copying: after a region (or window, or screen) is chosen it stays editable (handles, drag to move) and a bar
   appears beside it: select, arrow, line, rectangle, ellipse, text, pencil, marker, numbered marker, censor (pixelate / blur / solid),
   spotlight, crop, colour picker; colours, three sizes, undo / redo, copy, save. Keys: X A L R O T P M N B E H C I S pick a tool,
