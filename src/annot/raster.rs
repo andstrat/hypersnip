@@ -10,7 +10,7 @@ use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke,
 
 use super::censor;
 use super::gdi_text;
-use super::model::{self, Color, FRect, Item, Kind, MARKER_ALPHA, MARKER_FACTOR, PtF, SPOTLIGHT_DIM};
+use super::model::{self, Color, FRect, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, PtF, SPOTLIGHT_DIM};
 use crate::rect::Rect;
 use crate::snip::frame::Frame;
 
@@ -28,6 +28,13 @@ fn stroke(width: f32, cap: LineCap, join: LineJoin) -> Stroke {
 /// Draws `items` onto `frame`, which is the pixels of the virtual-screen rectangle whose top-left is `origin`. Returns false when the
 /// frame is not consistent (nothing is touched).
 pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_steps: bool) -> bool {
+    let links = if connect_steps { model::step_links(items) } else { Vec::new() };
+    render_with(frame, origin, items, &links)
+}
+
+/// [`render`] with the arrows between the numbered markers given: when `items` are only a part of the document, the markers among them
+/// do not tell which follow each other. (An arrow is drawn when both its markers are there.)
+pub fn render_with(frame: &mut Frame, origin: (i32, i32), items: &[Item], links: &[Link]) -> bool {
     if !frame.is_consistent() {
         return false;
     }
@@ -45,32 +52,31 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
     }
     let order = model::paint_order(items);
     let dim_at = model::dim_at(&order);
-    let connect_at = model::connectors_at(&order);
+    let links = model::place_links(links, &order);
     let whole = FRect { l: 0.0, t: 0.0, r: w as f32, b: h as f32 };
     // (one more turn than there are items: the dim or the connectors may go after the last)
     for ix in 0..=order.len() {
-        if connect_steps && connect_at == Some(ix) {
-            for (start, end, color, sw) in model::step_connectors(items) {
-                let (start, end) = (local(start), local(end));
-                let shape = model::arrow_shape(start, end, sw);
-                let p = paint(color, 1.0, true);
-                let st = stroke(sw, LineCap::Round, LineJoin::Round);
-                for (d0, d1) in model::dashed_segments(start, shape.shaft_end, sw * 3.0, sw * 2.0) {
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(d0.0, d0.1);
-                    pb.line_to(d1.0, d1.1);
-                    if let Some(path) = pb.finish() {
-                        pm.stroke_path(&path, &p, &st, Transform::identity(), None);
-                    }
+        for (_, link) in links.iter().filter(|(at, _)| *at == ix) {
+            let (color, sw) = (link.color, link.width);
+            let (start, end) = (local(link.start), local(link.end));
+            let shape = model::arrow_shape(start, end, sw);
+            let p = paint(color, 1.0, true);
+            let st = stroke(sw, LineCap::Round, LineJoin::Round);
+            for (d0, d1) in model::dashed_segments(start, shape.shaft_end, sw * 3.0, sw * 2.0) {
+                let mut pb = PathBuilder::new();
+                pb.move_to(d0.0, d0.1);
+                pb.line_to(d1.0, d1.1);
+                if let Some(path) = pb.finish() {
+                    pm.stroke_path(&path, &p, &st, Transform::identity(), None);
                 }
-                let mut hb = PathBuilder::new();
-                hb.move_to(shape.tip.0, shape.tip.1);
-                hb.line_to(shape.left.0, shape.left.1);
-                hb.line_to(shape.right.0, shape.right.1);
-                hb.close();
-                if let Some(path) = hb.finish() {
-                    pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
-                }
+            }
+            let mut hb = PathBuilder::new();
+            hb.move_to(shape.tip.0, shape.tip.1);
+            hb.line_to(shape.left.0, shape.left.1);
+            hb.line_to(shape.right.0, shape.right.1);
+            hb.close();
+            if let Some(path) = hb.finish() {
+                pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
             }
         }
         if dim_at == Some(ix) {
@@ -625,5 +631,65 @@ mod tests {
         assert!(render(&mut f_on, (0, 0), &items, true));
         let painted_on = (60..140).filter(|&x| at(&f_on, x, 100) != [255, 255, 255]).count();
         assert!(painted_on > 10, "connector pixels painted between steps when connect_steps is true: {painted_on}");
+    }
+
+    #[test]
+    fn the_order_a_background_fill_makes_changes_no_pixel() {
+        // the same drawings with and without a fill that fills nothing, in many random snips: whatever the fill moved over or left
+        // under covers and censors, now and for what is drawn later, the picture must stay the same
+        let mut seed = 7u32;
+        let mut pick = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        for round in 0..300 {
+            let mut plain = doc();
+            let mut filled = doc();
+            let connect = round % 2 == 1;
+            (plain.connect_steps, filled.connect_steps) = (connect, connect);
+            for _ in 0..3 + pick(9) {
+                let mut p = || (pick(120) as f32, pick(120) as f32);
+                let (a, b, c) = (p(), p(), p());
+                let r = FRect::from_pts(a, b);
+                let small = FRect::from_pts(a, (a.0 + 30.0, a.1 + 20.0));
+                let pixels = (0..20 * 20).flat_map(|i| [(i % 251) as u8, 90, 200, 255]).collect();
+                let kind = match pick(15) {
+                    0 => Kind::Arrow { a, b },
+                    1 => Kind::Line { a, b },
+                    2 => Kind::Rect(r),
+                    3 => Kind::Ellipse(r),
+                    4 => Kind::Text { at: a, text: "ab".into(), ext: model::text_extent("ab", 16.0) },
+                    5 => Kind::Pencil(vec![a, b, c]),
+                    6 => Kind::Marker(vec![a, b, c]),
+                    7 | 8 => Kind::Number { at: a, n: plain.next_number(), arrow: None, label: String::new(), label_ext: (0.0, 0.0) },
+                    9 => Kind::Censor { r: small, mode: [CensorMode::Solid, CensorMode::Pixelate, CensorMode::Blur][pick(3) as usize] },
+                    10 => Kind::Piece { at: a, bitmap: model::Bitmap::new(20, 20, pixels) },
+                    11 => Kind::Fill(small),
+                    12 => Kind::Erase(vec![a, (a.0 + 15.0, a.1 + 9.0)]),
+                    13 => Kind::Lens { at: a },
+                    _ => {
+                        filled.recolour((0.0, 0.0), model::Bitmap::new(1, 1, vec![0; 4]));
+                        continue;
+                    }
+                };
+                let width = match kind {
+                    Kind::Lens { .. } | Kind::Text { .. } => 16.0,
+                    Kind::Number { .. } | Kind::Erase(_) | Kind::Censor { .. } => 8.0,
+                    _ => 3.0,
+                };
+                let color = Color(pick(256) as u8, pick(256) as u8, pick(256) as u8);
+                for d in [&mut plain, &mut filled] {
+                    let mut it = d.new_item(kind.clone());
+                    (it.color, it.width) = (color, width);
+                    d.add(it);
+                }
+            }
+            filled.recolour((0.0, 0.0), model::Bitmap::new(1, 1, vec![0; 4]));
+            let (mut f, mut g) = (flat(130, 130, [230, 220, 210]), flat(130, 130, [230, 220, 210]));
+            render(&mut f, (0, 0), &plain.items, connect);
+            render(&mut g, (0, 0), &filled.items, connect);
+            let bad = (0..130 * 130).find(|i| at(&f, i % 130, i / 130) != at(&g, i % 130, i / 130));
+            assert_eq!(bad.map(|i| (i % 130, i / 130)), None, "round {round}, connectors {connect}: {:?}", filled.items);
+        }
     }
 }

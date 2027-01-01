@@ -18,6 +18,7 @@ use crate::annot::raster;
 use crate::annot::recolour::recolour;
 use crate::rect::Rect;
 use crate::snip::frame::{Frame, Part, crop_parts};
+use crate::snip::keys::beat_during;
 
 impl Annot {
     /// The picture inside `rect` as it stands.
@@ -30,7 +31,7 @@ impl Annot {
         let parts: Vec<_> = sources.iter().map(Source::part).collect();
         let mut f = crop_parts(&parts, rect)?;
         let items: Vec<Item> = items.into_iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).cloned().collect();
-        raster::render(&mut f, (rect.left, rect.top), &items, self.doc.connect_steps).then_some(f)
+        raster::render_with(&mut f, (rect.left, rect.top), &items, &self.doc.links()).then_some(f)
     }
 
     /// The pixels of the area `r` and the colour around it. The whole snip is put together and the piece cut from that: a censor
@@ -61,11 +62,16 @@ impl Annot {
     /// that box. Returns whether anything changed (then one item was made).
     pub fn fill(&mut self, sources: &[Source], from: PtF, within: Option<FRect>) -> bool {
         let sel = self.doc.sel;
-        // (without the drawings on top of the picture: they are not filled, and they stay on top of the fill)
-        let Some(f) = self.composite_of(sources, sel, model::picture_layer(&self.doc.items)) else { return false };
+        self.doc.finish_edit();
         let seed = ((from.0.floor() as i32 - sel.left).clamp(0, sel.width() - 1), (from.1.floor() as i32 - sel.top).clamp(0, sel.height() - 1));
         let within = within.map(|r| Rect::new(r.l as i32 - sel.left, r.t as i32 - sel.top, r.r as i32 - sel.left, r.b as i32 - sel.top));
-        let Some(r) = recolour(&f.bgra, f.width, f.height, seed, within, self.doc.color) else { return false };
+        // (a big picture may take seconds, and the keys must not go to the program underneath meanwhile)
+        let changed = beat_during(|| {
+            // (without the drawings and glasses that go on top of the fill: they are not filled, and the page under them is)
+            let f = self.composite_of(sources, sel, model::split_for_fill(&self.doc.items, &self.doc.links()).0)?;
+            recolour(&f.bgra, f.width, f.height, seed, within, self.doc.color)
+        });
+        let Some(r) = changed else { return false };
         let bitmap = Bitmap::new(r.area.width() as u32, r.area.height() as u32, r.bgra);
         if self.register(&bitmap).is_none() {
             return false;
@@ -190,6 +196,7 @@ fn common_colour(f: &Frame, rect: Rect, points: impl Iterator<Item = PtF>) -> Op
 mod tests {
     // (explicit names: a glob would bring in the toolkit's `test` attribute)
     use super::{Annot, Color, FRect, Frame, Kind, Rect, Source, raster};
+    use crate::annot::gesture::Done;
     use crate::annot::model::{CensorMode, Tool};
 
     const BACK: [u8; 4] = [200, 200, 200, 255];
@@ -585,5 +592,220 @@ mod tests {
                 }
             }
         }
+    }
+
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    fn put(a: &mut Annot, kind: Kind, color: Color, width: f32) -> u32 {
+        let mut it = a.doc.new_item(kind);
+        (it.color, it.width) = (color, width);
+        a.doc.add(it)
+    }
+
+    fn rub(a: &mut Annot, points: &[(f32, f32)], width: f32) -> u32 {
+        put(a, Kind::Erase(points.to_vec()), Color(255, 255, 255), width)
+    }
+
+    fn arrow(a: &mut Annot) -> u32 {
+        put(a, Kind::Arrow { a: (10.0, 50.0), b: (50.0, 50.0) }, Color(0, 0, 255), 3.0)
+    }
+
+    fn mark(a: &mut Annot, n: u32, x: f32) -> u32 {
+        put(a, Kind::Number { at: (x, 70.0), n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, Color(0, 0, 255), 5.0)
+    }
+
+    /// A click on the page, away from everything the tests draw.
+    fn fill_page(a: &mut Annot, src: &[Source]) {
+        a.doc.color = Color(0, 255, 0);
+        assert!(a.fill(src, (2.5, 2.5), None));
+    }
+
+    fn shift(a: &mut Annot, id: u32, d: (f32, f32)) {
+        let moved = a.doc.item(id).unwrap().moved(d);
+        a.doc.replace_item(id, moved);
+    }
+
+    fn all(f: &Frame, r: (u32, u32, u32, u32), want: [u8; 4], what: &str) {
+        for (x, y) in (r.1..r.3).flat_map(|y| (r.0..r.2).map(move |x| (x, y))) {
+            assert_eq!(f.pixel(x, y), want, "{what}: ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_drawing_made_before_a_far_cover_is_moved_or_deleted_after_a_fill_without_a_trace() {
+        for (what, cover) in [("eraser", Kind::Erase(vec![(80.0, 85.0)])), ("glass", Kind::Lens { at: (80.0, 85.0) })] {
+            let (src, mut a) = (sources(), annot());
+            let id = arrow(&mut a);
+            put(&mut a, cover, Color(255, 255, 255), 8.0);
+            let before = a.doc.items.clone();
+            fill_page(&mut a, &src);
+            assert_eq!(export(&a, &src).pixel(25, 50), BLUE, "{what}");
+            assert_eq!(a.doc.top_hit((25.0, 50.0)), Some(id), "{what}: still picked up");
+            shift(&mut a, id, (0.0, 20.0));
+            let f = export(&a, &src);
+            all(&f, (5, 35, 60, 60), GREEN, what);
+            assert_eq!(f.pixel(25, 70), BLUE, "{what}: it is where it was moved to");
+            a.doc.selected = Some(id);
+            assert!(a.doc.delete_selected());
+            all(&export(&a, &src), (5, 35, 60, 80), GREEN, what);
+            a.doc.undo();
+            a.doc.undo();
+            assert_eq!(a.doc.items, before, "{what}: the fill is one step, the order with it");
+        }
+    }
+
+    #[test]
+    fn a_drawing_partly_erased_before_a_fill_stays_erased_and_in_place() {
+        let (src, mut a) = (sources(), annot());
+        let id = arrow(&mut a);
+        // (only the side of the head is rubbed out, beyond the box of the arrow's two ends)
+        rub(&mut a, &[(35.0, 57.0)], 6.0);
+        rub(&mut a, &[(20.0, 45.0), (20.0, 55.0)], 6.0);
+        fill_page(&mut a, &src);
+        let f = export(&a, &src);
+        assert_eq!((f.pixel(12, 50), f.pixel(20, 50), f.pixel(28, 50)), (BLUE, WHITE, BLUE));
+        assert_eq!(a.doc.top_hit((28.0, 50.0)), None, "part of the filled picture");
+        assert!(a.doc.items.iter().any(|i| i.id == id));
+    }
+
+    #[test]
+    fn a_stroke_inside_a_big_frame_or_beside_a_slanting_line_does_not_hold_them() {
+        let (src, mut a) = (sources(), annot());
+        let frame = put(&mut a, Kind::Rect(FRect { l: 8.0, t: 8.0, r: 92.0, b: 92.0 }), Color(0, 0, 255), 2.0);
+        let line = put(&mut a, Kind::Line { a: (12.0, 88.0), b: (88.0, 12.0) }, Color(0, 0, 255), 2.0);
+        rub(&mut a, &[(75.0, 75.0)], 8.0);
+        a.doc.color = Color(0, 255, 0);
+        assert!(a.fill(&src, (2.5, 2.5), None));
+        assert_eq!(a.doc.top_hit((8.0, 40.0)), Some(frame));
+        assert_eq!(a.doc.top_hit((50.0, 50.0)), Some(line));
+        assert_eq!(export(&a, &src).pixel(15, 40), GREEN, "the fill goes on under the frame");
+    }
+
+    #[test]
+    fn a_fill_brings_back_no_drawing_that_a_censor_hides() {
+        // the censor lies over the line only because a cover was made in between
+        for cover in [Kind::Lens { at: (80.0, 85.0) }, Kind::Erase(vec![(80.0, 85.0)])] {
+            let (src, mut a) = (sources(), annot());
+            let line = put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
+            put(&mut a, cover, Color(255, 255, 255), 8.0);
+            put(&mut a, Kind::Censor { r: FRect { l: 10.0, t: 40.0, r: 60.0, b: 60.0 }, mode: CensorMode::Solid }, Color(255, 0, 255), 1.0);
+            all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], "before");
+            fill_page(&mut a, &src);
+            all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], "after");
+            assert_eq!(a.doc.top_hit((30.0, 50.0)).filter(|id| *id == line), None);
+            fill_page_again(&mut a, &src);
+            all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], "after two");
+        }
+    }
+
+    fn fill_page_again(a: &mut Annot, src: &[Source]) {
+        a.doc.color = Color(0, 200, 200);
+        assert!(a.fill(src, (2.5, 2.5), None));
+    }
+
+    #[test]
+    fn a_censor_moved_or_made_after_a_fill_hides_what_it_would_have_hidden_without_it() {
+        let hider = |r| Kind::Censor { r, mode: CensorMode::Solid };
+        let over = FRect { l: 10.0, t: 40.0, r: 60.0, b: 60.0 };
+        for made_after in [false, true] {
+            let (src, mut a) = (sources(), annot());
+            put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
+            put(&mut a, Kind::Lens { at: (50.0, 50.0) }, Color(0, 0, 255), 6.0);
+            rub(&mut a, &[(90.0, 10.0)], 6.0);
+            let censor = (!made_after).then(|| put(&mut a, hider(over.translate((20.0, 30.0))), Color(255, 0, 255), 1.0));
+            fill_page(&mut a, &src);
+            match censor {
+                Some(id) => shift(&mut a, id, (-20.0, -30.0)),
+                None => {
+                    put(&mut a, hider(over), Color(255, 0, 255), 1.0);
+                }
+            }
+            all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], if made_after { "made" } else { "moved" });
+            fill_page_again(&mut a, &src);
+            all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], "and after another fill");
+        }
+    }
+
+    #[test]
+    fn a_glass_placed_before_a_fill_shows_the_filled_page_and_can_still_be_moved() {
+        for covers in [vec![], vec![(85.0, 15.0)]] {
+            let (src, mut a) = (sources(), annot());
+            let id = put(&mut a, Kind::Lens { at: (60.0, 60.0) }, Color(0, 0, 255), 14.0);
+            if !covers.is_empty() {
+                rub(&mut a, &covers, 8.0);
+            }
+            fill_page(&mut a, &src);
+            let f = export(&a, &src);
+            all(&f, (53, 53, 67, 67), GREEN, "in the glass");
+            a.refresh_patches(&src);
+            let r = a.doc.item(id).unwrap().bounds().inflate(1.0).to_rect(&a.doc.sel);
+            let preview = a.patch_bytes(id).unwrap();
+            for (x, y) in (r.top..r.bottom).flat_map(|y| (r.left..r.right).map(move |x| (x, y))) {
+                let i = (((y - r.top) * r.width() + x - r.left) * 4) as usize;
+                assert_eq!(preview[i..i + 4], f.pixel(x as u32, y as u32), "on the screen at {x},{y}");
+            }
+            assert_eq!(a.doc.top_hit((60.0, 60.0)), Some(id));
+            // over the dark and red square: that is what it shows now, and the page is whole where it was
+            shift(&mut a, id, (-35.0, -35.0));
+            let f = export(&a, &src);
+            all(&f, (42, 42, 80, 80), GREEN, "where it was");
+            assert_eq!((f.pixel(18, 25), f.pixel(32, 25)), ([0, 0, 40, 255], [0, 0, 255, 255]));
+        }
+    }
+
+    #[test]
+    fn what_was_erased_from_a_glass_does_not_come_back_with_a_fill() {
+        let (src, mut a) = (sources(), annot());
+        // the glass shows the square twice as large; the stroke takes its right part out, beside the square itself
+        let id = put(&mut a, Kind::Lens { at: (25.0, 25.0) }, Color(0, 0, 255), 14.0);
+        rub(&mut a, &[(34.0, 18.0), (34.0, 32.0)], 6.0);
+        assert_eq!(export(&a, &src).pixel(33, 25), WHITE);
+        fill_page(&mut a, &src);
+        let f = export(&a, &src);
+        for (x, y) in (18..32).flat_map(|y| (32..36).map(move |x| (x, y))) {
+            let p = f.pixel(x, y);
+            assert!(p[1] >= 250, "({x}, {y}): {p:?}");
+        }
+        assert_eq!(a.doc.top_hit((25.0, 25.0)).filter(|i| *i == id), None);
+    }
+
+    #[test]
+    fn the_arrows_between_markers_outlive_a_fill_and_erased_ones_stay_erased() {
+        let drawn = |f: &Frame, x: std::ops::Range<u32>| x.filter(|x| { let p = f.pixel(*x, 70); p[0] > 200 && p[1] < 60 }).count();
+        // a stroke far from everything, then one across the arrow from 1 to 2
+        for (stroke, cut) in [([(60.0, 5.0), (70.0, 5.0)], false), ([(30.0, 60.0), (30.0, 80.0)], true)] {
+            let (src, mut a) = (sources(), annot());
+            a.doc.connect_steps = true;
+            mark(&mut a, 1, 10.0);
+            let two = mark(&mut a, 2, 50.0);
+            rub(&mut a, &stroke, 6.0);
+            mark(&mut a, 3, 90.0);
+            fill_page(&mut a, &src);
+            let f = export(&a, &src);
+            assert!(drawn(&f, 57..83) > 10, "from 2 to 3 (cut: {cut})");
+            assert!(drawn(&f, 17..43) > 5, "from 1 to 2 (cut: {cut})");
+            if cut {
+                all(&f, (28, 62, 32, 78), WHITE, "rubbed out");
+            }
+            assert_eq!(a.doc.top_hit((50.0, 70.0)).is_some(), !cut, "a marker with an arrow cut short is part of the picture");
+            assert!(a.doc.item(two).is_some());
+        }
+    }
+
+    #[test]
+    fn a_box_dragged_up_and_left_is_filled_like_any_other() {
+        let (src, mut a) = (sources(), annot());
+        a.doc.tool = Tool::Fill;
+        a.doc.color = Color(0, 255, 0);
+        a.gesture.press(&mut a.doc, (70.0, 80.0), false);
+        a.gesture.moved(&mut a.doc, (50.0, 55.0), false);
+        let Done::Fill { from, within } = a.gesture.released(&mut a.doc, (50.0, 55.0), false) else { panic!() };
+        assert_eq!((from, within), ((70.0, 80.0), Some(FRect { l: 50.0, t: 55.0, r: 70.0, b: 80.0 })));
+        assert!(a.fill(&src, from, within));
+        let f = export(&a, &src);
+        all(&f, (50, 55, 70, 80), GREEN, "in the box");
+        assert_eq!((f.pixel(49, 60), f.pixel(70, 60), f.pixel(60, 54), f.pixel(60, 80)), (BACK, BACK, BACK, BACK));
     }
 }

@@ -21,7 +21,8 @@
 //! it safe:
 //! * Off unless a session asked for it, and gone with the [`KeyGrab`]: a key is never swallowed after the session ends.
 //! * Fail-open: the hook swallows only while the interface thread keeps beating ([`beat`]); a thread that hangs for two seconds leaves
-//!   the keyboard to the system again at once, without anyone doing anything.
+//!   the keyboard to the system again at once, without anyone doing anything. A background fill may take longer than that on a big
+//!   picture: it always ends, so a helper thread beats while it runs ([`beat_during`]), and only then.
 //! * Modifier keys, Alt and Windows-key chords (Alt+Tab, Win+D), Ctrl chords other than those, function keys and media keys always
 //!   pass. AltGr counts as typing (it makes `@` and `\` on many layouts), not as Ctrl.
 //! * A key that was already down when the session began is not ours (it passes, with its repeats) until seen up once, the same rule as
@@ -35,9 +36,10 @@
 //! snip (`rf-win/src/snip/escape.rs`, which grabbed Escape alone), the same code made to carry three keys.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -362,6 +364,26 @@ fn live_mode() -> u8 {
 /// The interface thread says it is alive. The session's timer calls this every few milliseconds.
 pub fn beat() {
     BEAT.store(unsafe { GetTickCount64() }, Ordering::Release);
+}
+
+/// Runs `work` on this thread and beats for it meanwhile. Only for work of the interface thread that is known to end (a background
+/// fill of a big, dense picture takes longer than [`BEAT_MAX_MS`]): work that could hang must leave the keyboard to the system.
+pub fn beat_during<T>(work: impl FnOnce() -> T) -> T {
+    beating(Duration::from_millis(300), &beat, work)
+}
+
+fn beating<T>(every: Duration, beat: &(impl Fn() + Sync), work: impl FnOnce() -> T) -> T {
+    std::thread::scope(|s| {
+        // (dropped when the work is over, also by a panic: that ends the helper at once)
+        let (_done, over) = mpsc::channel::<()>();
+        // (without a helper the work is done all the same)
+        let _ = std::thread::Builder::new().name("snip-beat".into()).spawn_scoped(s, move || {
+            while over.recv_timeout(every) == Err(mpsc::RecvTimeoutError::Timeout) {
+                beat();
+            }
+        });
+        work()
+    })
 }
 
 /// The keys the session took since the last call, oldest first.
@@ -780,6 +802,30 @@ mod tests {
             k.on_key(false, 0x41, true, plain(), String::new);
         }
         assert_eq!(k.events.len(), EVENTS_MAX);
+    }
+
+    #[test]
+    fn long_work_keeps_beating_and_stops_when_it_is_done() {
+        let beats = AtomicU32::new(0);
+        let count = || {
+            beats.fetch_add(1, Ordering::SeqCst);
+        };
+        let quick = std::time::Instant::now();
+        assert_eq!(beating(Duration::from_secs(30), &count, || 7), 7);
+        assert!(quick.elapsed() < Duration::from_secs(10), "short work is not held up");
+        assert_eq!(beats.load(Ordering::SeqCst), 0);
+        beating(Duration::from_millis(5), &count, || {
+            let begun = std::time::Instant::now();
+            while beats.load(Ordering::SeqCst) < 3 && begun.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let n = beats.load(Ordering::SeqCst);
+        assert!(n >= 3, "{n}");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(beats.load(Ordering::SeqCst), n, "nobody beats for a thread that may hang later");
+        // work that panics takes its helper with it
+        assert!(std::panic::catch_unwind(|| beating(Duration::from_secs(30), &|| {}, || panic!("on purpose"))).is_err());
     }
 
     #[test]

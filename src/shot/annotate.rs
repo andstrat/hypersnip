@@ -19,7 +19,7 @@ use super::finish::Source;
 use crate::annot::gdi_text::FAMILY;
 use crate::annot::gesture::Gesture;
 use crate::annot::raster;
-use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Item, Kind, LINE_HEIGHT, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, handle_points};
+use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Item, Kind, LINE_HEIGHT, Link, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, handle_points};
 use crate::rect::Rect;
 use crate::snip::frame::{Frame, Part, crop_parts};
 use crate::snip::geom::Monitor;
@@ -37,7 +37,8 @@ struct PatchKey {
     color: Color,
     at: FRect,
     sel: Rect,
-    connect: bool,
+    /// The arrows between the numbered markers below it.
+    links: Vec<Link>,
 }
 
 /// Where the picture is drawn: the point of the virtual screen at the window's top-left, and how many of its pixels a logical pixel of
@@ -77,6 +78,9 @@ struct Patch {
     image: Arc<RenderImage>,
 }
 
+/// A kept picture of the snip: the items and arrows on it, the snip's rectangle and the pixels.
+type Under = (Vec<Item>, Rect, Vec<Link>, Arc<Frame>);
+
 /// The session of annotating one snip.
 pub struct Annot {
     pub doc: Doc,
@@ -93,7 +97,7 @@ pub struct Annot {
     /// The picture point under the pointer when a drag began to move the view.
     pan: Option<model::PtF>,
     /// The snip as it is under a magnifying glass, kept while the glass is dragged over it.
-    under: Option<(Vec<Item>, Rect, bool, Arc<Frame>)>,
+    under: Option<Under>,
     /// The pictures of the pieces, by the bitmap's id; they live as long as the session (undo may bring any of them back).
     pub(super) images: HashMap<u64, Arc<RenderImage>>,
 }
@@ -183,24 +187,23 @@ impl Annot {
         std::mem::take(&mut self.retired)
     }
 
-    /// The snip with `below` drawn on it.
-    fn under(&mut self, sources: &[Source], below: &[Item]) -> Option<Arc<Frame>> {
+    /// The snip with `below` and the arrows `links` drawn on it.
+    fn under(&mut self, sources: &[Source], below: &[Item], links: &[Link]) -> Option<Arc<Frame>> {
         let sel = self.doc.sel;
-        let connect = self.doc.connect_steps;
-        if let Some((items, at, connected, f)) = &self.under
+        if let Some((items, at, linked, f)) = &self.under
             && *at == sel
-            && *connected == connect
+            && linked == links
             && items == below
         {
             return Some(f.clone());
         }
         let parts: Vec<_> = sources.iter().map(Source::part).collect();
         let mut f = crop_parts(&parts, sel)?;
-        if !raster::render(&mut f, (sel.left, sel.top), below, self.doc.connect_steps) {
+        if !raster::render_with(&mut f, (sel.left, sel.top), below, links) {
             return None;
         }
         let f = Arc::new(f);
-        self.under = Some((below.to_vec(), sel, connect, f.clone()));
+        self.under = Some((below.to_vec(), sel, links.to_vec(), f.clone()));
         Some(f)
     }
 
@@ -208,6 +211,7 @@ impl Annot {
     /// gone. Called when a change is over, and at every move of a glass.
     pub fn refresh_patches(&mut self, sources: &[Source]) {
         let order: Vec<Item> = model::paint_order(self.doc.items.iter().chain(self.doc.draft.iter())).into_iter().cloned().collect();
+        let links = if self.doc.connect_steps { model::step_links(&order) } else { Vec::new() };
         let wanted: Vec<u32> = order.iter().filter(|i| matches!(i.kind, Kind::Censor { .. } | Kind::Lens { .. })).map(|i| i.id).collect();
         let gone: Vec<u32> = self.patches.keys().copied().filter(|id| !wanted.contains(id)).collect();
         for id in gone {
@@ -221,6 +225,8 @@ impl Annot {
             };
             // (the dim of the spotlights is painted over everything by the overlay, so it is not in the picture)
             let below: Vec<Item> = order[..ix].iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).cloned().collect();
+            let has = |id: u32| below.iter().any(|i| i.id == id);
+            let links: Vec<Link> = links.iter().filter(|l| has(l.from) && has(l.to)).copied().collect();
             let later: Vec<Item> = match it.kind {
                 // (only what reaches the glass: each of these means drawing the whole snip again)
                 Kind::Lens { .. } => {
@@ -230,7 +236,7 @@ impl Annot {
                 }
                 _ => Vec::new(),
             };
-            let key = PatchKey { below, later, rect, mode, width: it.width.to_bits(), color: it.color, at: it.bounds(), sel: self.doc.sel, connect: self.doc.connect_steps };
+            let key = PatchKey { below, later, rect, mode, width: it.width.to_bits(), color: it.color, at: it.bounds(), sel: self.doc.sel, links };
             if self.patches.get(&it.id).is_some_and(|p| p.key == key) {
                 continue;
             }
@@ -254,21 +260,21 @@ impl Annot {
         let f = if !key.later.is_empty() {
             // (censors average over their whole rectangles: drawn on the whole snip, then the glass's piece cut from it)
             items.extend(key.later.iter().cloned());
-            let mut all = (*self.under(sources, &key.below)?).clone();
-            if !raster::render(&mut all, (self.doc.sel.left, self.doc.sel.top), &items, key.connect) {
+            let mut all = (*self.under(sources, &key.below, &key.links)?).clone();
+            if !raster::render_with(&mut all, (self.doc.sel.left, self.doc.sel.top), &items, &key.links) {
                 return None;
             }
             let part = Part { rect: self.doc.sel, width: all.width, height: all.height, bgra: &all.bgra, light: None };
             crop_parts(&[part], key.rect)?
         } else {
             let mut f = if whole {
-                let under = self.under(sources, &key.below)?;
+                let under = self.under(sources, &key.below, &key.links)?;
                 let part = Part { rect: self.doc.sel, width: under.width, height: under.height, bgra: &under.bgra, light: None };
                 crop_parts(&[part], key.rect)?
             } else {
                 crop_parts(&parts, key.rect)?
             };
-            if !raster::render(&mut f, (key.rect.left, key.rect.top), &items, key.connect) {
+            if !raster::render_with(&mut f, (key.rect.left, key.rect.top), &items, &key.links) {
                 return None;
             }
             f
@@ -336,7 +342,8 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
     let holes: Vec<FRect> = order.iter().filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(*r) } else { None }).collect();
     // All spotlights are one dim (what is outside every one of them), at the same place in the order as in the file.
     let dim_at = model::dim_at(&order);
-    let connect_at = model::connectors_at(&order);
+    let links = if doc.connect_steps { model::step_links(order.iter().copied()) } else { Vec::new() };
+    let links = model::place_links(&links, &order);
     // what goes on the next canvas and the text elements over it
     let mut run: Vec<Op> = Vec::new();
     let mut texts: Vec<Div> = Vec::new();
@@ -353,17 +360,15 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
         };
     }
     for ix in 0..=order.len() {
-        if doc.connect_steps && connect_at == Some(ix) {
-            run.push(Op::Connectors(order.iter().map(|i| (*i).clone()).collect()));
-        }
+        run.extend(links.iter().filter(|(at, _)| *at == ix).map(|(_, l)| Op::Connector(**l)));
         if dim_at == Some(ix) {
             // (over the text made before it too)
             flush!();
             run.push(Op::Dim(holes.clone()));
         }
         let Some(it) = order.get(ix).copied() else { break };
-        // a picture, or what covers: the text made before it goes under it
-        if it.kind.covers() && !texts.is_empty() {
+        // a picture, or what covers: the text made before it goes under it (a censor only comes after a text it hides)
+        if (it.kind.covers() || matches!(it.kind, Kind::Censor { .. })) && !texts.is_empty() {
             flush!();
         }
         match &it.kind {
@@ -470,8 +475,8 @@ fn path_of(points: &[Point<Pixels>], closed: bool, width: f32) -> Option<Path> {
 
 /// One thing a canvas of the layer paints.
 enum Op {
-    /// The connector arrows between the numbered markers (all items are given: the markers are picked out of them).
-    Connectors(Vec<Item>),
+    /// A connector arrow between two numbered markers.
+    Connector(Link),
     /// The spotlights' dim, around these holes.
     Dim(Vec<FRect>),
     Item { item: Item, editing: bool },
@@ -483,21 +488,20 @@ fn paint_ops(ops: &[Op], v: View, sel: Rect, clip: Bounds<Pixels>, accent: Hsla,
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
         for op in ops {
             match op {
-                Op::Connectors(all) => {
-                    for (start, end, color, w) in model::step_connectors(all) {
-                        let col = hsla_of(color, 1.0);
-                        let shape = model::arrow_shape(start, end, w);
-                        let lw = w / s;
-                        for (d0, d1) in model::dashed_segments(start, shape.shaft_end, w * 3.0, w * 2.0) {
-                            if let Some(p) = path_of(&[lp(&v, d0), lp(&v, d1)], false, lw) {
-                                window.paint_path(p, col);
-                            }
-                        }
-                        let mut pb = PathBuilder::fill();
-                        pb.add_polygon(&[lp(&v, shape.tip), lp(&v, shape.left), lp(&v, shape.right)], true);
-                        if let Ok(p) = pb.build() {
+                Op::Connector(Link { start, end, color, width: w, .. }) => {
+                    let (start, end, w) = (*start, *end, *w);
+                    let col = hsla_of(*color, 1.0);
+                    let shape = model::arrow_shape(start, end, w);
+                    let lw = w / s;
+                    for (d0, d1) in model::dashed_segments(start, shape.shaft_end, w * 3.0, w * 2.0) {
+                        if let Some(p) = path_of(&[lp(&v, d0), lp(&v, d1)], false, lw) {
                             window.paint_path(p, col);
                         }
+                    }
+                    let mut pb = PathBuilder::fill();
+                    pb.add_polygon(&[lp(&v, shape.tip), lp(&v, shape.left), lp(&v, shape.right)], true);
+                    if let Ok(p) = pb.build() {
+                        window.paint_path(p, col);
                     }
                 }
                 Op::Dim(holes) => {

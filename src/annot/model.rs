@@ -215,14 +215,24 @@ impl Kind {
     }
 }
 
-/// The order the items are drawn in, on the screen and in the file: the order they were made in, except that a censor and a background
-/// fill go under the drawings, but never under a piece, a fill or an eraser stroke made before them (a pasted piece could otherwise not
-/// be censored).
+/// The order the items are drawn in, on the screen and in the file: the order they were made in, except that a censor goes under the
+/// drawings, but never under a piece, a fill or an eraser stroke made before it (a pasted piece could otherwise not be censored).
+///
+/// A background fill is a stencil of the picture of its time, so everything up to the last one is drawn exactly as it stands in the
+/// list ([`Doc::recolour`] put it in order). What that lifted over the fill may be older than a cover that stayed below: a censor made
+/// after such a cover hid those drawings before the fill (the ids tell), so it still goes over them.
 pub fn paint_order<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
-    let mut out: Vec<&Item> = Vec::new();
-    let mut censor_at = 0;
-    for it in items {
-        if matches!(it.kind, Kind::Censor { .. } | Kind::Recolour { .. }) {
+    let items: Vec<&Item> = items.into_iter().collect();
+    let filled = filled_len(&items);
+    let mut out = items[..filled].to_vec();
+    let mut censor_at = filled;
+    for it in &items[filled..] {
+        if matches!(it.kind, Kind::Censor { .. }) {
+            if let Some(cover) = last_cover_before(items.iter().copied(), it.id)
+                && let Some(last) = out[censor_at..].iter().rposition(|i| i.id <= cover)
+            {
+                censor_at += last + 1;
+            }
             out.insert(censor_at, it);
             censor_at += 1;
         } else {
@@ -235,18 +245,188 @@ pub fn paint_order<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Ite
     out
 }
 
-/// The picture as it is, without the drawings on top of it: [`paint_order`] up to the last item that is part of the picture. (The
-/// drawings before that one stay: what covers them has to cover them here too.)
-pub fn picture_layer<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
-    let mut order = paint_order(items);
-    order.truncate(order.iter().rposition(|i| i.kind.is_picture()).map_or(0, |i| i + 1));
-    order
+/// How many of `items` are at or before the last background fill.
+fn filled_len(items: &[&Item]) -> usize {
+    items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. })).map_or(0, |i| i + 1)
 }
 
-/// Where in [`paint_order`] the arrows between numbered markers go: under the first marker, so that what covers the picture later
-/// covers them too.
-pub fn connectors_at(order: &[&Item]) -> Option<usize> {
-    order.iter().position(|i| matches!(i.kind, Kind::Number { .. }))
+/// The id of the newest cover that is older than the item `id` (ids count up as items are made).
+fn last_cover_before<'a>(items: impl IntoIterator<Item = &'a Item>, id: u32) -> Option<u32> {
+    items.into_iter().filter(|i| i.kind.covers() && i.id < id).map(|i| i.id).max()
+}
+
+/// The items in two parts for a new background fill, each in [`paint_order`]: what is part of the picture and is filled with it, and
+/// what goes on top of the fill. Drawings and magnifying glasses go on top, over covers and censors they do not touch; one that
+/// something painted later and staying below touches stays too, or what was hidden of it would come back. An arrow between markers
+/// that is cut that way keeps both its markers below, and then counts as one that stays.
+pub fn split_for_fill<'a>(items: &'a [Item], links: &[Link]) -> (Vec<&'a Item>, Vec<&'a Item>) {
+    let order = paint_order(items);
+    let filled = filled_len(&order);
+    let spotlight = |i: &Item| matches!(i.kind, Kind::Spotlight(_));
+    let mut stays: Vec<bool> = order.iter().enumerate().map(|(ix, i)| !spotlight(i) && (ix < filled || (i.kind.is_picture() && !matches!(i.kind, Kind::Lens { .. })))).collect();
+    let shapes: Vec<Vec<Part>> = order.iter().map(|i| parts_of(i)).collect();
+    // (one that stays may hold what it lies on: until nothing more does)
+    loop {
+        let mut more = false;
+        for ix in (0..order.len()).rev() {
+            if !stays[ix] && !spotlight(order[ix]) && (ix + 1..order.len()).any(|k| stays[k] && touch(&shapes[ix], &shapes[k])) {
+                stays[ix] = true;
+                more = true;
+            }
+        }
+        for (at, link) in place_links(links, &order) {
+            let ends: Vec<usize> = (0..order.len()).filter(|k| order[*k].id == link.from || order[*k].id == link.to).collect();
+            let shape = arrow_parts(link.start, link.end, link.width);
+            if !ends.iter().all(|k| stays[*k]) && (at..order.len()).any(|k| stays[k] && !ends.contains(&k) && touch(&shape, &shapes[k])) {
+                ends.iter().for_each(|k| stays[*k] = true);
+                more = true;
+            }
+            if ends.iter().all(|k| stays[*k]) {
+                for k in 0..at {
+                    if !stays[k] && !spotlight(order[k]) && touch(&shapes[k], &shape) {
+                        stays[k] = true;
+                        more = true;
+                    }
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let (under, over): (Vec<_>, Vec<_>) = order.into_iter().zip(stays).partition(|(_, stays)| *stays);
+    let items = |part: Vec<(&'a Item, bool)>| part.into_iter().map(|(i, _)| i).collect();
+    (items(under), items(over))
+}
+
+/// Where in [`paint_order`] each arrow between numbered markers goes (before the item at the index): under the markers, but over what
+/// changed the picture before the later of its two markers was made, so that only what covers the picture after that covers the arrow
+/// too. An arrow with a marker that is not in `order` is left out.
+pub fn place_links<'l>(links: &'l [Link], order: &[&Item]) -> Vec<(usize, &'l Link)> {
+    let Some(first) = order.iter().filter(|i| matches!(i.kind, Kind::Number { .. })).map(|i| i.id).min() else { return Vec::new() };
+    let place = |id: u32| order.iter().position(|i| i.id == id);
+    let at = |l: &Link| {
+        let later = place(l.from)?.max(place(l.to)?);
+        // (and over the drawings that are older than such a cover or than all markers: a fill may have lifted them, so the ids tell)
+        let cover = last_cover_before(order.iter().copied(), order[later].id);
+        let over = |i: &&Item| i.kind.is_picture() || i.id < first || cover.is_some_and(|c| i.id <= c);
+        Some(order[..later].iter().rposition(over).map_or(0, |i| i + 1))
+    };
+    links.iter().filter_map(|l| Some((at(l)?, l))).collect()
+}
+
+/// A part of what an item paints, to tell whether two items touch: a stroke with round ends (its half width last), or a box.
+#[derive(Clone, Copy, Debug)]
+enum Part {
+    Stroke(PtF, PtF, f32),
+    Area(FRect),
+}
+
+impl Part {
+    fn bounds(&self) -> FRect {
+        match self {
+            Part::Stroke(a, b, half) => FRect::from_pts(*a, *b).inflate(*half),
+            Part::Area(r) => *r,
+        }
+    }
+}
+
+/// Whether two items may share a pixel, soft edges included (rather yes than no).
+fn touch(a: &[Part], b: &[Part]) -> bool {
+    const EDGE: f32 = 2.0;
+    let near = |p: &FRect, q: &FRect| p.l - EDGE <= q.r && q.l - EDGE <= p.r && p.t - EDGE <= q.b && q.t - EDGE <= p.b;
+    let b: Vec<(Part, FRect)> = b.iter().map(|p| (*p, p.bounds())).collect();
+    a.iter().any(|p| {
+        let box_p = p.bounds();
+        b.iter().any(|(q, box_q)| {
+            near(&box_p, box_q)
+                && match (p, q) {
+                    (Part::Area(_), Part::Area(_)) => true,
+                    (Part::Stroke(a, b, half), Part::Area(r)) | (Part::Area(r), Part::Stroke(a, b, half)) => {
+                        let c = [(r.l, r.t), (r.r, r.t), (r.r, r.b), (r.l, r.b)];
+                        r.contains(*a) || (0..4).any(|i| segment_gap(*a, *b, c[i], c[(i + 1) % 4]) <= half + EDGE)
+                    }
+                    (Part::Stroke(a, b, half), Part::Stroke(c, d, other)) => segment_gap(*a, *b, *c, *d) <= half + other + EDGE,
+                }
+        })
+    })
+}
+
+/// The distance between the segments `a`-`b` and `c`-`d`.
+fn segment_gap(a: PtF, b: PtF, c: PtF, d: PtF) -> f32 {
+    let side = |p: PtF, q: PtF, r: PtF| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+    if side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0 {
+        return 0.0;
+    }
+    dist_to_segment(a, c, d).min(dist_to_segment(b, c, d)).min(dist_to_segment(c, a, b)).min(dist_to_segment(d, a, b))
+}
+
+fn arrow_parts(a: PtF, b: PtF, width: f32) -> Vec<Part> {
+    let s = arrow_shape(a, b, width);
+    let head = FRect::from_pts(s.tip, s.left).union(&FRect::from_pts(s.right, s.right));
+    vec![Part::Stroke(a, s.shaft_end, width / 2.0), Part::Area(head.inflate(width / 4.0))]
+}
+
+/// A freehand line as it is drawn: rounded through the middles of its segments (see `raster`), cut into straight pieces.
+fn freehand_parts(v: &[PtF], half: f32) -> Vec<Part> {
+    let line = |a: PtF, b: PtF| Part::Stroke(a, b, half);
+    let (Some(&first), Some(&last)) = (v.first(), v.last()) else { return Vec::new() };
+    if v.len() < 3 {
+        return vec![line(first, last)];
+    }
+    let mut out = Vec::new();
+    let mut from = first;
+    for w in v.windows(2).skip(1) {
+        let (bend, to) = (w[0], ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0));
+        let (start, off) = (from, (from.0 - 2.0 * bend.0 + to.0).hypot(from.1 - 2.0 * bend.1 + to.1));
+        // (so many pieces that none is further than half a pixel from the curve)
+        let n = (off / 2.0).sqrt().ceil().max(1.0) as usize;
+        for k in 1..=n {
+            let t = k as f32 / n as f32;
+            let on = |a: f32, b: f32, c: f32| (1.0 - t) * (1.0 - t) * a + 2.0 * t * (1.0 - t) * b + t * t * c;
+            let p = (on(start.0, bend.0, to.0), on(start.1, bend.1, to.1));
+            out.push(line(from, p));
+            from = p;
+        }
+    }
+    out.push(line(from, last));
+    out
+}
+
+/// What the item paints.
+fn parts_of(it: &Item) -> Vec<Part> {
+    let half = it.width / 2.0;
+    match &it.kind {
+        Kind::Arrow { a, b } => arrow_parts(*a, *b, it.width),
+        Kind::Line { a, b } => vec![Part::Stroke(*a, *b, half)],
+        Kind::Rect(r) => {
+            let side = |l, t, r, b| Part::Area(FRect { l, t, r, b }.inflate(half));
+            vec![side(r.l, r.t, r.r, r.t), side(r.l, r.b, r.r, r.b), side(r.l, r.t, r.l, r.b), side(r.r, r.t, r.r, r.b)]
+        }
+        Kind::Ellipse(r) => {
+            const N: usize = 96;
+            let at = |i: usize| {
+                let a = i as f32 / N as f32 * std::f32::consts::TAU;
+                ((r.l + r.r + r.width() * a.cos()) / 2.0, (r.t + r.b + r.height() * a.sin()) / 2.0)
+            };
+            (0..N).map(|i| Part::Stroke(at(i), at(i + 1), half)).collect()
+        }
+        Kind::Pencil(v) | Kind::Erase(v) => freehand_parts(v, half),
+        Kind::Marker(v) => freehand_parts(v, half * MARKER_FACTOR),
+        // (a glyph may reach a little out of the measured box)
+        Kind::Text { .. } => vec![Part::Area(it.bounds().inflate(4.0))],
+        Kind::Number { at, arrow, label, label_ext, .. } => {
+            let mut parts = vec![match step_label_pill(*at, it.width, label, *label_ext, false) {
+                Some(pill) => Part::Area(pill),
+                None => Part::Stroke(*at, *at, it.width),
+            }];
+            parts.extend(arrow.iter().flat_map(|tip| arrow_parts(*at, *tip, number_arrow_width(it.width))));
+            parts
+        }
+        Kind::Lens { at } => vec![Part::Stroke(*at, *at, it.width + lens_ring(it.width) / 2.0)],
+        Kind::Censor { .. } | Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. } => vec![Part::Area(it.bounds())],
+        Kind::Spotlight(_) => Vec::new(),
+    }
 }
 
 /// Where in [`paint_order`] the spotlights' dim goes (before the item at this index; the length: after all): at the first spotlight, but
@@ -554,21 +734,32 @@ pub fn arrow_shape(a: PtF, b: PtF, width: f32) -> ArrowShape {
     ArrowShape { shaft_end: (b.0 - ux * head * 0.8, b.1 - uy * head * 0.8), tip: b, left: (base.0 - uy * half, base.1 + ux * half), right: (base.0 + uy * half, base.1 - ux * half) }
 }
 
+/// A connector arrow between the numbered markers with the ids `from` and `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Link {
+    pub from: u32,
+    pub to: u32,
+    pub start: PtF,
+    pub end: PtF,
+    pub color: Color,
+    pub width: f32,
+}
+
 /// Connector arrows between consecutive numbered markers (`1 -> 2 -> 3`), trimmed to their circle edges.
 /// Overlapping or nearly-touching circles are skipped.
-pub fn step_connectors(items: &[Item]) -> Vec<(PtF, PtF, Color, f32)> {
-    let mut steps: Vec<(u32, PtF, f32, Color, Option<FRect>)> = items
-        .iter()
+pub fn step_links<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<Link> {
+    let mut steps: Vec<(u32, PtF, f32, Color, Option<FRect>, u32)> = items
+        .into_iter()
         .filter_map(|it| match &it.kind {
-            Kind::Number { at, n, label, label_ext, .. } => Some((*n, *at, it.width, it.color, step_label_pill(*at, it.width, label, *label_ext, false))),
+            Kind::Number { at, n, label, label_ext, .. } => Some((*n, *at, it.width, it.color, step_label_pill(*at, it.width, label, *label_ext, false), it.id)),
             _ => None,
         })
         .collect();
     steps.sort_by_key(|s| s.0);
     let mut out = Vec::new();
     for pair in steps.windows(2) {
-        let (_, a_at, a_w, a_col, a_pill) = pair[0];
-        let (_, b_at, b_w, _, b_pill) = pair[1];
+        let (_, a_at, a_w, a_col, a_pill, from) = pair[0];
+        let (_, b_at, b_w, _, b_pill, to) = pair[1];
         let (dx, dy) = (b_at.0 - a_at.0, b_at.1 - a_at.1);
         let dist = (dx * dx + dy * dy).sqrt();
         if dist > f32::EPSILON {
@@ -582,10 +773,16 @@ pub fn step_connectors(items: &[Item]) -> Vec<(PtF, PtF, Color, f32)> {
             let start = (a_at.0 + ux * (a_out + 2.0), a_at.1 + uy * (a_out + 2.0));
             let end = (b_at.0 - ux * (b_out + 2.0), b_at.1 - uy * (b_out + 2.0));
             let stroke_w = (a_w * 0.18).max(2.0);
-            out.push((start, end, a_col, stroke_w));
+            out.push(Link { from, to, start, end, color: a_col, width: stroke_w });
         }
     }
     out
+}
+
+/// [`step_links`] without the ids.
+#[cfg(test)]
+fn step_connectors(items: &[Item]) -> Vec<(PtF, PtF, Color, f32)> {
+    step_links(items).into_iter().map(|l| (l.start, l.end, l.color, l.width)).collect()
 }
 
 /// How far the ray from a marker's centre along the unit vector `dir` stays inside the marker (its circle, or its label pill).
@@ -869,18 +1066,30 @@ impl Doc {
     /// moved onto, and strengthened, traces of the weaker one would stay on top of it.
     fn censor_over_fills(&mut self, id: u32) {
         let Some(ix) = self.items.iter().position(|i| i.id == id && matches!(i.kind, Kind::Censor { .. })) else { return };
-        if let Some(last) = self.items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. }))
-            && last > ix
+        // (after what the fill lifted too, where the censor hid it before: see `paint_order`)
+        let cover = last_cover_before(&self.items, id);
+        if self.filled_over_at(ix)
+            && let Some(last) = self.items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. }) || cover.is_some_and(|c| i.id <= c))
         {
             let it = self.items.remove(ix);
             self.items.insert(last, it);
         }
     }
 
-    /// Whether the item at `ix` is a piece or a glass from before a background fill. It is part of the filled picture: moved, it
-    /// would slide under the fill and leave a ghost.
+    /// Whether a background fill was made over the item at `ix`.
+    fn filled_over_at(&self, ix: usize) -> bool {
+        self.items[ix + 1..].iter().any(|i| matches!(i.kind, Kind::Recolour { .. }))
+    }
+
+    /// Whether the item at `ix` is part of a filled picture (see [`split_for_fill`]): moved, it would slide under the fill and leave a
+    /// ghost. (Not a censor: it goes over the fill when it is changed.)
     fn filled_over(&self, ix: usize) -> bool {
-        matches!(self.items[ix].kind, Kind::Piece { .. } | Kind::Lens { .. }) && self.items[ix + 1..].iter().any(|i| matches!(i.kind, Kind::Recolour { .. }))
+        !matches!(self.items[ix].kind, Kind::Censor { .. }) && self.filled_over_at(ix)
+    }
+
+    /// The arrows between the numbered markers, when they are shown.
+    pub fn links(&self) -> Vec<Link> {
+        if self.connect_steps { step_links(&self.items) } else { Vec::new() }
     }
 
     /// The handle of the snip's own rectangle near `p`, if any (the nearest of the eight, within reach).
@@ -1046,11 +1255,17 @@ impl Doc {
         self.selected = None;
     }
 
-    /// A background in a new colour (the changed pixels of `bitmap`, its top-left at `at`) is put on the picture: one step.
+    /// A background in a new colour (the changed pixels of `bitmap`, its top-left at `at`) is put on the picture, under the
+    /// drawings (see [`split_for_fill`]): one step.
     pub fn recolour(&mut self, at: PtF, bitmap: Arc<Bitmap>) {
         self.finish_edit();
         self.push_undo();
+        let links = self.links();
+        let (under, over) = split_for_fill(&self.items, &links);
+        let (under, over): (Vec<Item>, Vec<Item>) = (under.into_iter().cloned().collect(), over.into_iter().cloned().collect());
+        self.items = under;
         self.push_item(Kind::Recolour { at, bitmap }, self.color);
+        self.items.extend(over);
         self.area = None;
         self.selected = None;
     }
@@ -1318,7 +1533,7 @@ mod tests {
         assert_eq!(order[1].id, line);
         assert_eq!(d.top_hit((30.0, 10.0)), Some(line), "the drawing is still picked up");
         assert_eq!(d.top_hit((30.0, 50.0)), None, "a fill is not");
-        assert_eq!(picture_layer(&d.items).len(), 1);
+        assert_eq!(split_for_fill(&d.items, &[]).0.len(), 1);
         assert!(order[0].kind.hides() && !order[0].kind.covers());
         d.undo();
         assert_eq!(d.items.len(), 1);
@@ -1368,8 +1583,8 @@ mod tests {
     }
 
     #[test]
-    fn a_redone_fill_lets_go_of_a_piece_or_a_glass_it_covers() {
-        for kind in [Kind::Piece { at: (60.0, 60.0), bitmap: Bitmap::new(10, 10, vec![255; 400]) }, Kind::Lens { at: (60.0, 60.0) }] {
+    fn a_redone_fill_lets_go_of_a_piece_it_covers_and_keeps_hold_of_a_glass() {
+        for (kind, held) in [(Kind::Piece { at: (60.0, 60.0), bitmap: Bitmap::new(10, 10, vec![255; 400]) }, false), (Kind::Lens { at: (60.0, 60.0) }, true)] {
             let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
             let under = d.new_item(kind);
             let under = d.add(under);
@@ -1377,8 +1592,54 @@ mod tests {
             d.undo();
             d.selected = Some(under);
             d.redo();
-            assert_eq!(d.selected, None);
+            assert_eq!(d.selected, held.then_some(under));
         }
+    }
+
+    #[test]
+    fn a_fill_holds_what_a_later_cover_touches_and_lifts_the_rest() {
+        // (each item, a stroke that only comes near it, and one that touches what it paints)
+        let box_ = FRect { l: 20.0, t: 20.0, r: 80.0, b: 80.0 };
+        let hook = vec![(20.0, 20.0), (80.0, 20.0), (80.0, 80.0)];
+        let cases = [
+            (Kind::Rect(box_), (50.0, 50.0), (80.0, 50.0)),
+            (Kind::Ellipse(box_), (22.0, 22.0), (50.0, 20.0)),
+            (Kind::Line { a: (20.0, 20.0), b: (80.0, 80.0) }, (70.0, 30.0), (50.0, 50.0)),
+            (Kind::Arrow { a: (20.0, 50.0), b: (80.0, 50.0) }, (50.0, 65.0), (64.0, 59.0)),
+            // (drawn rounded: it stays away from its corner)
+            (Kind::Pencil(hook.clone()), (82.0, 14.0), (72.0, 28.0)),
+            (Kind::Marker(hook), (30.0, 60.0), (30.0, 30.0)),
+            (Kind::Text { at: (20.0, 20.0), text: "a".into(), ext: (60.0, 20.0) }, (50.0, 60.0), (82.0, 30.0)),
+            (Kind::Lens { at: (50.0, 50.0) }, (70.0, 50.0), (53.0, 50.0)),
+        ];
+        for (kind, near, on) in cases {
+            for (at, held) in [(near, false), (on, true)] {
+                let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+                let mut it = d.new_item(kind.clone());
+                it.width = 4.0;
+                let id = d.add(it);
+                let mut rub = d.new_item(Kind::Erase(vec![at]));
+                rub.width = 4.0;
+                d.add(rub);
+                d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+                let ix = d.items.iter().position(|i| i.id == id).unwrap();
+                assert_eq!(d.filled_over(ix), held, "{kind:?} and {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawing_under_one_that_stays_below_a_fill_stays_below_it_too() {
+        let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+        d.tool = Tool::Line;
+        let mut ids = Vec::new();
+        for kind in [Kind::Line { a: (10.0, 10.0), b: (10.0, 50.0) }, Kind::Line { a: (5.0, 30.0), b: (90.0, 30.0) }, Kind::Line { a: (5.0, 80.0), b: (90.0, 80.0) }, Kind::Erase(vec![(80.0, 30.0)])] {
+            let it = d.new_item(kind);
+            ids.push(d.add(it));
+        }
+        d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+        let fill = ids[3] + 1;
+        assert_eq!(paint_order(&d.items).iter().map(|i| i.id).collect::<Vec<_>>(), [ids[0], ids[1], ids[3], fill, ids[2]]);
     }
 
     #[test]
