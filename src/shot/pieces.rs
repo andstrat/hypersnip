@@ -424,7 +424,7 @@ mod tests {
         a.doc.add(c);
         a.doc.tool = Tool::Number;
         for (n, x) in [(1, 15.0), (2, 85.0)] {
-            let m = a.doc.new_item(Kind::Number { at: (x, 70.0), n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) });
+            let m = a.doc.new_item(Kind::number((x, 70.0), n, None));
             a.doc.add(m);
         }
         let row = |f: &Frame| (40..60).filter(|x| f.pixel(*x, 70) != [0, 255, 0, 255]).count();
@@ -619,7 +619,7 @@ mod tests {
     }
 
     fn mark(a: &mut Annot, n: u32, x: f32) -> u32 {
-        put(a, Kind::Number { at: (x, 70.0), n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, Color(0, 0, 255), 5.0)
+        put(a, Kind::number((x, 70.0), n, None), Color(0, 0, 255), 5.0)
     }
 
     /// A click on the page, away from everything the tests draw.

@@ -22,6 +22,9 @@ pub enum BarAction {
     Size(usize),
     Censor(CensorMode),
     ToggleConnectSteps,
+    ToggleBackground,
+    /// A button of the style strip (drawn by the overlay, beside the text).
+    Style(crate::annot::markup::Button),
     Cut,
     CopyPiece,
     Paste,
@@ -144,6 +147,7 @@ impl Render for AnnotBarView {
         let (look, surface) = bar::look_of(cx);
         let c = Colors::of(&look);
         let fill = self.popup.fill(&look, surface);
+        let background = self.state.read(cx).annot.as_ref().and_then(|a| a.doc.background_shown());
         let (tool, color, custom, size, censor_mode, connect_steps, can_undo, can_redo, can_take, can_paste) = {
             let st = self.state.read(cx);
             match st.annot.as_ref() {
@@ -171,6 +175,10 @@ impl Render for AnnotBarView {
         }
         if tool == Tool::Number {
             tools = tools.child(sep(&c)).child(icon_button("annot-connect-steps", IconName::ArrowUpRight, text::number_connect_tip().into(), connect_steps, true, &c, BarAction::ToggleConnectSteps, cx));
+        }
+
+        if let Some(on) = background {
+            tools = tools.child(sep(&c)).child(icon_button("annot-background", IconName::RectangleHorizontal, text::background_tip().into(), on, true, &c, BarAction::ToggleBackground, cx));
         }
 
         if tool == Tool::Area {

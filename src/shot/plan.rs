@@ -106,6 +106,29 @@ pub fn annot_bar_rect(sel: &Rect, m: &Monitor) -> Rect {
     Rect::new(left, top, left + w, top + h)
 }
 
+/// The style strip's height and its gap to the text, logical px.
+pub const STRIP_H: f32 = 32.0;
+const STRIP_GAP: f32 = 6.0;
+
+/// The style strip (`width` logical px) beside the text at `text`: above it; below when there is no room above (the monitor's edge or
+/// the annotation bar `bar`); over it when there is room on neither side. Always whole on the monitor and never under the bar.
+pub fn strip_rect(text: &Rect, m: &Monitor, bar: &Rect, width: f32) -> Rect {
+    let s = scale_of(m);
+    let (w, h, gap) = ((width * s).round() as i32, (STRIP_H * s).round() as i32, (STRIP_GAP * s).round() as i32);
+    let left = text.left.min(m.rect.right - w).max(m.rect.left);
+    let at = |top: i32| Rect::new(left, top, left + w, top + h);
+    let under_bar = |r: &Rect| r.left < bar.right && bar.left < r.right && r.top < bar.bottom && bar.top < r.bottom;
+    let free = |r: &Rect| r.top >= m.rect.top && r.bottom <= m.rect.bottom && !under_bar(r);
+    if let Some(r) = [at(text.top - gap - h), at(text.bottom + gap)].into_iter().find(free) {
+        return r;
+    }
+    let over = at(text.top.min(m.rect.bottom - h).max(m.rect.top));
+    if !under_bar(&over) {
+        return over;
+    }
+    if bar.top - h >= m.rect.top { at(bar.top - h) } else { at(bar.bottom) }
+}
+
 /// The GIF recording's panel (logical px) and its place: beside the region like the annotation bar (below it, above it, else inside its
 /// bottom); it is kept out of the recording, so standing inside the region does no harm.
 pub const RECORDER_W: f32 = 380.0;
@@ -619,4 +642,20 @@ mod tests {
         assert_eq!(beside((995.0, 5.0), 200.0, 20.0, window, bar), (775.0, 25.0), "right of the bar: left of the pointer");
         assert_eq!(beside((310.0, 300.0), 200.0, 20.0, window, (300.0, 320.0, 700.0, 370.0)), (330.0, 80.0), "the bar is below: above it");
     }
+    #[test]
+    fn the_style_strip_goes_above_below_or_over_the_text_and_stays_on_the_monitor() {
+        let m = Monitor { rect: Rect::new(0, 0, 1920, 1080), scale: 1.0 };
+        let away = Rect::new(0, 900, 10, 910);
+        let strip = |text: Rect, bar: Rect| strip_rect(&text, &m, &bar, 266.0);
+        assert_eq!(strip(Rect::new(500, 300, 700, 330), away), Rect::new(500, 262, 766, 294), "above");
+        assert_eq!(strip(Rect::new(500, 10, 700, 40), away).top, 46, "below at the top edge");
+        assert_eq!(strip(Rect::new(1900, 300, 1915, 330), away).right, 1920);
+        assert_eq!(strip(Rect::new(-40, 300, 60, 330), away).left, 0);
+        assert_eq!(strip(Rect::new(500, 300, 700, 330), Rect::new(400, 200, 1100, 290)).top, 336, "the bar is above");
+        let full = Rect::new(500, 5, 700, 1075);
+        assert_eq!(strip(full, away).top, 5, "no room on either side");
+        let r = strip(full, Rect::new(400, 0, 1100, 88));
+        assert!(r.top >= 88 && r.bottom <= 1080, "{r:?}");
+    }
+
 }

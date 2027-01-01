@@ -371,7 +371,7 @@ mod tests {
         // (white to navy under mid-coloured small text: the case where a left-over fringe shows most)
         let text_on = |bg: [u8; 3]| {
             let mut f = Frame::filled(120, 24, [bg[2], bg[1], bg[0], 255]);
-            let kind = Kind::Text { at: (4.0, 4.0), text: "good eel 8".into(), ext: (0.0, 0.0) };
+            let kind = Kind::text((4.0, 4.0), "good eel 8", 1000.0);
             let item = Item { id: 1, kind, color: Color(110, 110, 120), width: 13.0 };
             assert!(raster::render(&mut f, (0, 0), &[item], false));
             f.bgra

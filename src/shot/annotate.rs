@@ -16,10 +16,13 @@ use std::sync::Arc;
 use gpui_kit::*;
 
 use super::finish::Source;
-use crate::annot::gdi_text::FAMILY;
+use crate::annot::edit::Editor;
+use crate::annot::gdi_text::{FAMILY, MONO};
+use crate::annot::text_layout::Layout;
+use crate::annot::model::{CODE_GROUND, PtF};
 use crate::annot::gesture::Gesture;
 use crate::annot::raster;
-use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Item, Kind, LINE_HEIGHT, Link, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, handle_points};
+use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, handle_points};
 use crate::rect::Rect;
 use crate::snip::frame::{Frame, Part, crop_parts};
 use crate::snip::geom::Monitor;
@@ -137,6 +140,12 @@ impl Annot {
     pub fn to_doc(&self, p: model::PtF) -> model::PtF {
         let (s, z, f) = (self.doc.sel_f(), self.zoom(), self.focus());
         (f.0 + (p.0 - (s.l + s.r) / 2.0) / z, f.1 + (p.1 - (s.t + s.b) / 2.0) / z)
+    }
+
+    /// Where the picture point `p` is on the screen (the other way round than [`Annot::to_doc`]).
+    pub fn to_screen(&self, p: model::PtF) -> model::PtF {
+        let (s, z, f) = (self.doc.sel_f(), self.zoom(), self.focus());
+        ((s.l + s.r) / 2.0 + (p.0 - f.0) * z, (s.t + s.b) / 2.0 + (p.1 - f.1) * z)
     }
 
     /// Sets the zoom and the middle, keeping what is shown inside the snip.
@@ -327,7 +336,7 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
     let top = Paintable { v, clip, sel: doc.sel, crop: doc.crop_draft, area: doc.area, fill: doc.fill_draft, selected: doc.selected.and_then(|id| doc.item(id)).cloned(), accent, margin: 3.0 * doc.reach_unit() };
     // the clipped space: children are placed in WINDOW coordinates, the clip moves them back
     let mut inner = div().absolute().left(px(-sx)).top(px(-sy)).w(px(win_w)).h(px(win_h));
-    let canvas_of = |f: Box<dyn FnOnce(&mut Window)>| canvas(|_, _, _| (), move |_, _, window, _| f(window)).absolute().left_0().top_0().w(px(win_w)).h(px(win_h));
+    let canvas_of = |f: Painter| canvas(|_, _, _| (), move |_, _, window, cx| f(window, cx)).absolute().left_0().top_0().w(px(win_w)).h(px(win_h));
     let picture = |image: &Arc<RenderImage>, r: FRect| {
         let b = lrect(&v, r);
         img(image.clone()).absolute().left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height).object_fit(ObjectFit::Fill)
@@ -345,13 +354,16 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
     let links = model::place_links(&links, &order);
     // what goes on the next canvas and the text elements over it
     let mut run: Vec<Op> = Vec::new();
-    let mut texts: Vec<Div> = Vec::new();
+    let mut texts: Vec<AnyElement> = Vec::new();
+    // an opaque box is among the texts: what comes after it must be painted over it
+    let mut boxed = false;
+    let text_of = |t: TextPaint| canvas_of(Box::new(move |window, cx| paint_text(&t, clip, window, cx))).into_any_element();
     macro_rules! flush {
         () => {
             if !run.is_empty() {
                 let ops = std::mem::take(&mut run);
                 let sel = doc.sel;
-                inner = inner.child(canvas_of(Box::new(move |window| paint_ops(&ops, v, sel, clip, accent, window))));
+                inner = inner.child(canvas_of(Box::new(move |window, _| paint_ops(&ops, v, sel, clip, accent, window))));
             }
             for t in texts.drain(..) {
                 inner = inner.child(t);
@@ -366,6 +378,10 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
             run.push(Op::Dim(holes.clone()));
         }
         let Some(it) = order.get(ix).copied() else { break };
+        if boxed {
+            flush!();
+            boxed = false;
+        }
         // a picture, or what covers: the text made before it goes under it (a censor only comes after a text it hides)
         if (it.kind.covers() || matches!(it.kind, Kind::Censor { .. })) && !texts.is_empty() {
             flush!();
@@ -385,28 +401,15 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
                 }
                 None => run.push(Op::Item { item: it.clone(), editing: false }),
             },
-            Kind::Text { at, text, .. } => {
-                let editing = doc.editing == Some(it.id);
-                let at = lp(&v, *at);
-                let em = it.width / s;
-                // (the caret is only on the screen)
-                let shown = if editing { format!("{text}|") } else { text.clone() };
-                texts.push(
-                    div()
-                        .absolute()
-                        .left(at.x)
-                        .top(at.y)
-                        .font_family(FAMILY)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(em))
-                        .line_height(px(em * LINE_HEIGHT))
-                        .text_color(hsla_of(it.color, 1.0))
-                        .whitespace_nowrap()
-                        .child(shown),
-                );
+            Kind::Text { at, bg, layout, .. } => {
+                let ink = if *bg { it.color.contrast() } else { it.color };
+                let ground = bg.then(|| (it.bounds(), it.color, it.width * 0.25));
+                let open = doc.editor().filter(|_| doc.editing() == Some(it.id));
+                texts.push(text_of(TextPaint::new(open, v, *at, layout.clone(), ink, ground, accent)));
+                boxed = *bg;
             }
-            Kind::Number { at, n, label, label_ext, .. } => {
-                let editing = doc.editing == Some(it.id);
+            Kind::Number { at, n, label, layout, .. } => {
+                let editing = doc.editing() == Some(it.id);
                 run.push(Op::Item { item: it.clone(), editing });
                 let c = lp(&v, *at);
                 let r = it.width / s;
@@ -423,34 +426,22 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(r * 1.15))
                         .text_color(hsla_of(it.color.contrast(), 1.0))
-                        .child(n.to_string()),
+                        .child(n.to_string())
+                        .into_any_element(),
                 );
-                if model::step_label_pill(*at, it.width, label, *label_ext, editing).is_some() {
-                    let lx = lp(&v, (at.0 + it.width + it.width * 0.35, at.1)).x;
-                    let font = model::step_label_font(it.width) / s;
-                    let shown = if editing { format!("{label}|") } else { label.clone() };
-                    texts.push(
-                        div()
-                            .absolute()
-                            .left(lx)
-                            .top(c.y - px(r))
-                            .h(px(2.0 * r))
-                            .flex()
-                            .items_center()
-                            .font_family(FAMILY)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(font))
-                            .text_color(hsla_of(it.color.contrast(), 1.0))
-                            .whitespace_nowrap()
-                            .child(shown),
-                    );
+                if model::step_label_pill(*at, it.width, label, layout.width, editing).is_some() {
+                    // (an empty label being typed has no layout yet: a line of its size is made, for the caret)
+                    let layout = if layout.rows.is_empty() { Arc::new(crate::annot::gdi_text::plain("", model::step_label_font(it.width))) } else { layout.clone() };
+                    let origin = (at.0 + it.width + it.width * 0.35, at.1 - layout.height / 2.0);
+                    let open = doc.editor().filter(|_| editing);
+                    texts.push(text_of(TextPaint::new(open, v, origin, layout, it.color.contrast(), None, accent)));
                 }
             }
             _ => run.push(Op::Item { item: it.clone(), editing: false }),
         }
     }
     flush!();
-    inner = inner.child(canvas_of(Box::new(move |window| paint_top(&top, window))));
+    inner = inner.child(canvas_of(Box::new(move |window, _| paint_top(&top, window))));
     div().absolute().left(px(sx)).top(px(sy)).w(px(sw)).h(px(sh)).overflow_hidden().child(inner)
 }
 
@@ -470,6 +461,91 @@ fn path_of(points: &[Point<Pixels>], closed: bool, width: f32) -> Option<Path> {
     let mut b = PathBuilder::stroke(px(width));
     b.add_polygon(points, closed);
     b.build().ok()
+}
+
+/// What one canvas of the layer does when it is painted.
+type Painter = Box<dyn FnOnce(&mut Window, &mut App)>;
+
+/// One text to paint, from its layout.
+struct TextPaint {
+    v: View,
+    /// The top-left of the letters' box, picture pixels.
+    at: PtF,
+    layout: Arc<Layout>,
+    /// The letters' colour.
+    ink: Color,
+    /// The filled box: its rectangle, colour and corner radius.
+    ground: Option<(FRect, Color, f32)>,
+    /// While it is typed: the caret's position in the source, and the selection.
+    caret: Option<usize>,
+    selection: Option<std::ops::Range<usize>>,
+    accent: Hsla,
+}
+
+impl TextPaint {
+    /// `open`: the editor, when this is the text being typed.
+    fn new(open: Option<&Editor>, v: View, at: PtF, layout: Arc<Layout>, ink: Color, ground: Option<(FRect, Color, f32)>, accent: Hsla) -> TextPaint {
+        // (on whole pixels, as in the file)
+        let at = (at.0.round(), at.1.round());
+        TextPaint { v, at, layout, ink, ground, caret: open.map(|e| e.caret()), selection: open.map(|e| e.selection()), accent }
+    }
+}
+
+/// Every run at its own place, on the layout's baseline; kerning and ligatures are off, as in the file (see `gdi_text.rs`).
+fn paint_text(t: &TextPaint, clip: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let v = t.v;
+    let s = v.scale;
+    let rect = |l: f32, top: f32, r: f32, b: f32| lrect(&v, FRect { l: t.at.0 + l, t: t.at.1 + top, r: t.at.0 + r, b: t.at.1 + b });
+    let features = FontFeatures::new(["kern", "liga", "clig", "calt"].into_iter().filter_map(|f| FontFeatureTag::new(f.as_bytes().try_into().ok()?)).map(|f| (f, 0)));
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        if let Some((r, color, radius)) = t.ground {
+            window.paint_quad(fill(lrect(&v, r), hsla_of(color, 1.0)).corner_radii(px(radius / s)));
+        }
+        for row in &t.layout.rows {
+            for run in row.runs.iter().filter(|r| r.style.code) {
+                window.paint_quad(fill(rect(run.x, row.top, run.x + run.width(), row.top + row.height), hsla_of(t.ink, CODE_GROUND)));
+            }
+        }
+        if let Some(sel) = t.selection.clone().filter(|r| !r.is_empty()) {
+            for (l, top, r, b) in t.layout.selection_boxes(sel) {
+                window.paint_quad(fill(rect(l, top, r, b), Hsla { a: 0.4, ..t.accent }));
+            }
+        }
+        for row in &t.layout.rows {
+            for run in &row.runs {
+                if run.text.trim().is_empty() && !run.style.strike {
+                    continue;
+                }
+                let mut f = font(if run.face.mono { MONO } else { FAMILY });
+                f.weight = FontWeight(f32::from(run.face.weight));
+                if run.face.italic {
+                    f.style = FontStyle::Italic;
+                }
+                f.features = features.clone();
+                let color = hsla_of(t.ink, if run.style.marker { 0.45 } else { 1.0 });
+                let strikethrough = run.style.strike.then(|| StrikethroughStyle { thickness: px((run.size / 20.0).round().max(1.0) / s), color: Some(color) });
+                let text_run = TextRun { len: run.text.len(), font: f, color, background_color: None, underline: None, strikethrough };
+                let line = window.text_system().shape_line(run.text.clone().into(), px(run.size / s), &[text_run], None);
+                // (where the toolkit puts the baseline in a line of this height)
+                let height = px(row.height / s);
+                let baseline = (height - line.ascent - line.descent) / 2.0 + line.ascent;
+                let mut origin = lp(&v, (t.at.0 + run.x, t.at.1 + row.baseline));
+                origin.y -= baseline;
+                if let Err(e) = line.paint(origin, height, TextAlign::Left, None, window, cx) {
+                    log::warn!("a text could not be painted: {e:#}");
+                }
+            }
+        }
+        if let Some(pos) = t.caret {
+            let (x, row) = t.layout.caret(pos);
+            if let Some(row) = t.layout.rows.get(row) {
+                let mut b = rect(x, row.top, x, row.top + row.height);
+                b.size.width = px(2.0);
+                b.origin.x -= px(1.0);
+                window.paint_quad(fill(b, hsla_of(t.ink, 1.0)));
+            }
+        }
+    });
 }
 
 /// One thing a canvas of the layer paints.
@@ -589,7 +665,7 @@ fn paint_item(it: &Item, v: &View, s: f32, editing: bool, accent: Hsla, window: 
         }
         Kind::Pencil(pts) => freehand(window, v, pts, w, col),
         Kind::Marker(pts) => freehand(window, v, pts, w * MARKER_FACTOR, hsla_of(it.color, MARKER_ALPHA)),
-        Kind::Number { at, arrow, label, label_ext, .. } => {
+        Kind::Number { at, arrow, label, layout, .. } => {
             if let Some(tip) = arrow
                 && ((tip.0 - at.0).powi(2) + (tip.1 - at.1).powi(2)).sqrt() > it.width
             {
@@ -605,7 +681,7 @@ fn paint_item(it: &Item, v: &View, s: f32, editing: bool, accent: Hsla, window: 
                 }
             }
             let r = px(it.width / s);
-            if let Some(pill) = model::step_label_pill(*at, it.width, label, *label_ext, editing) {
+            if let Some(pill) = model::step_label_pill(*at, it.width, label, layout.width, editing) {
                 window.paint_quad(fill(lrect(v, pill), col).corner_radii(r));
             } else {
                 let c = lp(v, *at);

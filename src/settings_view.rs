@@ -574,6 +574,12 @@ impl Render for SettingsView {
                         switch("pin_borderless", s.pin_borderless, &look, cx, |this, cx| this.change(cx, |s| s.pin_borderless = !s.pin_borderless)),
                     ))
                     .child(row(
+                        text::markdown(),
+                        Some(text::markdown_hint()),
+                        &look,
+                        switch("markdown", s.markdown, &look, cx, |this, cx| this.change(cx, |s| s.markdown = !s.markdown)),
+                    ))
+                    .child(row(
                         text::after_snip(),
                         Some(if s.after_snip == AfterSnip::Windows { text::after_snip_windows_hint() } else { text::after_snip_hint() }),
                         &look,

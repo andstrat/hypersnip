@@ -372,6 +372,72 @@
   "en": "Connect steps"
  },
  {
+  "id": "fc996fb7",
+  "key": "Filled background",
+  "tr": "Filled background",
+  "en": "Filled background"
+ },
+ {
+  "id": "c2268d73",
+  "key": "Markdown in texts",
+  "tr": "Markdown in texts",
+  "en": "Markdown in texts"
+ },
+ {
+  "id": "f1d45226",
+  "key": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets",
+  "tr": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets",
+  "en": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets"
+ },
+ {
+  "id": "2e75a7b1",
+  "key": "Bold (Ctrl+B)",
+  "tr": "Bold (Ctrl+B)",
+  "en": "Bold (Ctrl+B)"
+ },
+ {
+  "id": "4554f807",
+  "key": "Italic (Ctrl+I)",
+  "tr": "Italic (Ctrl+I)",
+  "en": "Italic (Ctrl+I)"
+ },
+ {
+  "id": "27d584a0",
+  "key": "Strikethrough (Ctrl+Shift+X)",
+  "tr": "Strikethrough (Ctrl+Shift+X)",
+  "en": "Strikethrough (Ctrl+Shift+X)"
+ },
+ {
+  "id": "a8310ffc",
+  "key": "Code (Ctrl+E)",
+  "tr": "Code (Ctrl+E)",
+  "en": "Code (Ctrl+E)"
+ },
+ {
+  "id": "386f2f49",
+  "key": "Large header",
+  "tr": "Large header",
+  "en": "Large header"
+ },
+ {
+  "id": "3dee429b",
+  "key": "Medium header",
+  "tr": "Medium header",
+  "en": "Medium header"
+ },
+ {
+  "id": "6a44eb61",
+  "key": "Small header",
+  "tr": "Small header",
+  "en": "Small header"
+ },
+ {
+  "id": "112b0203",
+  "key": "Bullet list",
+  "tr": "Bullet list",
+  "en": "Bullet list"
+ },
+ {
   "id": "45599092",
   "key": "Thin",
   "tr": "Thin",

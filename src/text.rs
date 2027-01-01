@@ -334,6 +334,9 @@ pub fn censor_name(mode: CensorMode) -> &'static str {
         CensorMode::Solid => t!("Solid block"),
     }
 }
+pub fn background_tip() -> &'static str {
+    t!("Filled background")
+}
 pub fn number_connect_tip() -> &'static str {
     t!("Connect steps")
 }
@@ -411,6 +414,25 @@ pub fn pin_borderless() -> &'static str {
 }
 pub fn pin_borderless_hint() -> &'static str {
     t!("Off: a pinned picture has a thin white line around it, so it stands out on a background of its own colour")
+}
+pub fn markdown() -> &'static str {
+    t!("Markdown in texts")
+}
+pub fn markdown_hint() -> &'static str {
+    t!("**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets")
+}
+pub fn style_tip(button: crate::annot::markup::Button) -> &'static str {
+    use crate::annot::markup::{Button, LineKind, Mark};
+    match button {
+        Button::Mark(Mark::Bold) => t!("Bold (Ctrl+B)"),
+        Button::Mark(Mark::Italic) => t!("Italic (Ctrl+I)"),
+        Button::Mark(Mark::Strike) => t!("Strikethrough (Ctrl+Shift+X)"),
+        Button::Mark(Mark::Code) => t!("Code (Ctrl+E)"),
+        Button::Block(LineKind::Header(1)) => t!("Large header"),
+        Button::Block(LineKind::Header(2)) => t!("Medium header"),
+        Button::Block(LineKind::Header(_)) => t!("Small header"),
+        Button::Block(_) => t!("Bullet list"),
+    }
 }
 pub fn ocr_saved() -> &'static str {
     t!("Saved")

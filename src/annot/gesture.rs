@@ -23,6 +23,10 @@ enum Drag {
     Lift { from: PtF },
     MoveItem { id: u32, from: PtF, orig: Item, pushed: bool, was_selected: bool },
     GripItem { id: u32, grip: Grip, orig: Item, pushed: bool },
+    /// A text's width grip.
+    Width { id: u32, from: PtF, pushed: bool },
+    /// Selecting in the text being typed.
+    Select { from: PtF },
     ResizeSel { h: Handle, orig: Rect, pushed: bool },
     MoveSel { from: PtF, orig: Rect, pushed: bool },
     /// The picker waits for the release.
@@ -72,10 +76,28 @@ impl Gesture {
         !matches!(self.drag, Drag::Idle)
     }
 
+    /// A single click's press (the overlay counts clicks).
+    #[cfg(test)]
     pub fn press(&mut self, d: &mut Doc, p: PtF, shift: bool) {
-        let _ = shift;
+        self.press_counted(d, p, shift, 1);
+    }
+
+    /// `clicks`: 2 for the second press of a double click.
+    pub fn press_counted(&mut self, d: &mut Doc, p: PtF, shift: bool, clicks: usize) {
         d.end_nudge();
-        if d.editing.is_some() {
+        // a text's width grip comes before everything, the snip's handles too (a text often ends at the snip's edge)
+        if let Some(id) = d.width_grip_at(p) {
+            self.drag = Drag::Width { id, from: p, pushed: false };
+            return;
+        }
+        if d.editing().is_some() {
+            if d.in_open_text(p)
+                && let Some(pos) = d.text_position(p)
+            {
+                d.move_caret(|e| if clicks >= 2 { e.select_word(pos) } else { e.set_caret(pos, shift) });
+                self.drag = Drag::Select { from: p };
+                return;
+            }
             d.finish_edit();
         }
         // the handles of the snip's rectangle come first, whatever the tool
@@ -136,7 +158,7 @@ impl Gesture {
             }
             Tool::Number => {
                 let n = d.next_number();
-                d.draft = Some(d.new_item(Kind::Number { at: p, n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }));
+                d.draft = Some(d.new_item(Kind::number(p, n, None)));
                 self.drag = Drag::Draw { start: p };
             }
             Tool::Lens => {
@@ -198,6 +220,24 @@ impl Gesture {
         let unit = d.reach_unit();
         match self.drag.clone() {
             Drag::Idle | Drag::Pick | Drag::Lift { .. } => {}
+            Drag::Width { id, from, pushed } => {
+                if !pushed && dist(p, from) < CLICK_PX * unit {
+                    return;
+                }
+                if !pushed {
+                    d.step_for(id);
+                    self.drag = Drag::Width { id, from, pushed: true };
+                }
+                d.drag_width(id, p);
+            }
+            Drag::Select { from } => {
+                // (a press that does not move keeps the word a double click took)
+                if dist(p, from) >= CLICK_PX * unit
+                    && let Some(pos) = d.text_position(p)
+                {
+                    d.move_caret(|e| e.set_caret(pos, true));
+                }
+            }
             Drag::Area { start } => {
                 let p = clamp_into(p, &d.sel);
                 let end = if shift { clamp_into(constrain_square(start, p), &d.sel) } else { p };
@@ -318,7 +358,8 @@ impl Gesture {
                 }
                 if pushed { Done::Changed } else { Done::Nothing }
             }
-            Drag::GripItem { pushed, .. } | Drag::ResizeSel { pushed, .. } | Drag::MoveSel { pushed, .. } => {
+            Drag::Select { .. } => Done::Nothing,
+            Drag::Width { pushed, .. } | Drag::GripItem { pushed, .. } | Drag::ResizeSel { pushed, .. } | Drag::MoveSel { pushed, .. } => {
                 if pushed { Done::Changed } else { Done::Nothing }
             }
         }
@@ -499,17 +540,17 @@ mod tests {
         d.tool = Tool::Text;
         g.press(&mut d, (200., 200.), false);
         g.released(&mut d, (200., 200.), false);
-        let id = d.editing.expect("typing");
+        let id = d.editing().expect("typing");
         d.type_text("hello");
         // a click elsewhere ends it and starts another
         g.press(&mut d, (400., 350.), false);
         g.released(&mut d, (400., 350.), false);
-        assert_ne!(d.editing, Some(id));
+        assert_ne!(d.editing(), Some(id));
         d.finish_edit();
         assert_eq!(d.items.len(), 1, "the empty one is gone");
         // clicking the text edits it
         g.press(&mut d, (205., 205.), false);
-        assert_eq!(d.editing, Some(id));
+        assert_eq!(d.editing(), Some(id));
     }
 
     #[test]
@@ -545,7 +586,7 @@ mod tests {
         g.moved(&mut d, (204., 250.), false);
         assert!(matches!(d.draft.as_ref().map(|i| &i.kind), Some(Kind::Number { arrow: None, .. })));
         assert_eq!(g.released(&mut d, (204., 250.), false), Done::Changed);
-        assert_eq!(d.items[1].kind, Kind::Number { at: (200., 250.), n: 2, arrow: None, label: String::new(), label_ext: (0.0, 0.0) });
+        assert_eq!(d.items[1].kind, Kind::number((200., 250.), 2, None));
 
         // Escape/abort during drag does not increment next_number
         assert_eq!(d.next_number(), 3);
@@ -613,15 +654,110 @@ mod tests {
         g.press(&mut d, (200., 200.), false);
         assert_eq!(g.released(&mut d, (200., 200.), false), Done::Nothing);
         assert_eq!(d.selected, Some(id));
-        assert_eq!(d.editing, None);
+        assert_eq!(d.editing(), None);
 
         // second click on already-selected marker enters label edit mode
         g.press(&mut d, (200., 200.), false);
         assert_eq!(g.released(&mut d, (200., 200.), false), Done::Nothing);
-        assert_eq!(d.editing, Some(id));
+        assert_eq!(d.editing(), Some(id));
         d.type_text("Step one");
         d.finish_edit();
         let Kind::Number { label, .. } = &d.item(id).unwrap().kind else { panic!() };
         assert_eq!(label, "Step one");
     }
+
+    /// A text with a few words, being typed, with the text tool.
+    fn typing(d: &mut Doc) -> u32 {
+        d.tool = Tool::Text;
+        let id = d.begin_text((150., 150.));
+        d.edit(|e| e.paste("hello world again"));
+        id
+    }
+
+    #[test]
+    fn a_click_inside_the_text_being_typed_places_the_caret_and_a_drag_selects() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        let id = typing(&mut d);
+        let b = d.item(id).unwrap().bounds();
+        let mid = (b.t + b.b) / 2.0;
+        g.press(&mut d, (b.l + 1.0, mid), false);
+        g.released(&mut d, (b.l + 1.0, mid), false);
+        assert_eq!(d.editing(), Some(id), "typing goes on");
+        assert_eq!(d.editor().unwrap().caret(), 0);
+        drag(&mut g, &mut d, (b.l + 1.0, mid), (b.r - 1.0, mid), false);
+        assert_eq!(d.editor().unwrap().selected(), "hello world again");
+        g.press(&mut d, (b.l + 1.0, mid), false);
+        g.released(&mut d, (b.l + 1.0, mid), false);
+        g.press(&mut d, (b.r - 1.0, mid), true);
+        g.released(&mut d, (b.r - 1.0, mid), true);
+        assert_eq!(d.editor().unwrap().selected(), "hello world again", "Shift+click extends");
+        g.press_counted(&mut d, (b.l + 4.0, mid), false, 2);
+        g.released(&mut d, (b.l + 4.0, mid), false);
+        assert_eq!(d.editor().unwrap().selected(), "hello", "a double click takes the word, also after the release");
+        g.press(&mut d, (b.l + 1.0, b.b + 60.0), false);
+        assert_ne!(d.editing(), Some(id), "a press outside ends it");
+    }
+
+    #[test]
+    fn the_width_grip_wraps_the_text_and_is_one_step() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        let id = typing(&mut d);
+        d.finish_edit();
+        d.tool = Tool::Select;
+        d.selected = Some(id);
+        let b = d.item(id).unwrap().bounds();
+        let grip = d.item(id).unwrap().grips()[0].1;
+        let steps = d.undo_depth();
+        assert_eq!(drag(&mut g, &mut d, grip, (b.l + 70.0, grip.1), false), Done::Changed);
+        let narrow = d.item(id).unwrap().bounds();
+        assert!(narrow.width() < 70.0 && narrow.height() > b.height(), "{narrow:?}");
+        assert_eq!(d.undo_depth(), steps + 1);
+        d.undo();
+        assert_eq!(d.item(id).unwrap().bounds(), b);
+    }
+
+    #[test]
+    fn the_grip_of_a_text_being_typed_keeps_the_typing_and_works_at_the_snips_edge() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        d.tool = Tool::Text;
+        let id = d.begin_text((150., 150.));
+        d.edit(|e| e.paste(&"wide words ".repeat(20)));
+        let right = d.sel_f().r;
+        let b = d.item(id).unwrap().bounds();
+        d.drag_width(id, (right + 100.0, b.t));
+        let b = d.item(id).unwrap().bounds();
+        assert!((b.r + d.item(id).unwrap().width * 0.35 - right).abs() < 0.01, "no wider than the snip, with room for a background");
+        let grip = d.item(id).unwrap().grips()[0].1;
+        drag(&mut g, &mut d, grip, (right - 150.0, grip.1), false);
+        assert_eq!(d.editing(), Some(id));
+        assert_eq!(d.sel_f().r, right, "the snip was not resized");
+        assert!(d.item(id).unwrap().bounds().r < right - 100.0);
+        // filled and as wide as it goes, the grip is still on the snip
+        d.toggle_background();
+        d.drag_width(id, (right + 100.0, b.t));
+        assert!(d.item(id).unwrap().grips()[0].1.0 <= right + 0.01);
+        assert!(d.item(id).unwrap().bounds().r <= right + 0.01);
+    }
+
+
+    #[test]
+    fn a_double_click_on_nothing_typed_yet_is_harmless() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        d.tool = Tool::Text;
+        for clicks in [1, 2] {
+            g.press_counted(&mut d, (200., 200.), false, clicks);
+            g.released(&mut d, (200., 200.), false);
+        }
+        assert_eq!(d.editor().unwrap().text(), "");
+        assert_eq!(d.items.len(), 1);
+        d.finish_edit();
+        d.tool = Tool::Number;
+        drag(&mut g, &mut d, (300., 300.), (300., 300.), false);
+        let id = d.items[0].id;
+        d.edit_text(id);
+        let at = d.item(id).unwrap().grips().first().map_or((320., 300.), |g| g.1);
+        g.press_counted(&mut d, at, false, 2);
+        g.released(&mut d, at, false);
+    }
+
 }

@@ -40,8 +40,17 @@ are planned. It can already record short GIF clips (described below); longer rec
   The magnifying glass (G) puts an enlarged disc of what is under it into the picture. For detail work the wheel (or Ctrl+Plus /
   Ctrl+Minus) zooms into the snip, the middle button (or a drag with the select tool) moves the view, Ctrl+0 goes back.
   The picture is drawn at the capture's real pixels. The overlay never takes the foreground, so the keys come from a keyboard hook
-  that is on only while annotating (and lets everything through again if the program stops answering). Dead keys and input methods
-  do not compose in the text tool.
+  that is on only while annotating (and lets everything through again if the program stops answering).
+  Typing a text or a marker's label works like an editor: arrows (Ctrl: by word), Home / End (Ctrl: whole text), Shift to select,
+  Ctrl+A, Backspace / Delete (Ctrl: a word), Ctrl+Z / Ctrl+Y, Shift+Enter for a new line, Enter or Esc to finish. A long line
+  wraps at the snip's edge. While typing, Ctrl+C, Ctrl+X and Ctrl+V (also Ctrl+Insert, Shift+Insert) copy, cut and paste
+  the text's selection as plain text (the Copy button still copies the whole snip); a paste takes up to 10,000 characters.
+  The bar's background switch puts a text on a filled box in its colour. A selected text has a grip at its right
+  side that sets where its lines wrap. Settings has
+  a switch for markdown in texts (off by default): `**bold**` (Ctrl+B), `*italic*` (Ctrl+I), `~~struck~~` (Ctrl+Shift+X),
+  `` `code` `` (Ctrl+E), `#`, `##` and `###` headers, `- ` bullets; a backslash keeps a sign as typed. The signs show dimmed
+  while typing and go when the text is done, and a small strip of style buttons stands beside the text (marker labels take the
+  inline styles only). Accents typed with a dead key work; input methods (Chinese, Japanese and the like) do not.
 * Short GIFs: the toolbar's GIF button records the region (or window, or screen) chosen next, for the length beside it (3, 5,
   10, 15 or 30 seconds; a click on it goes to the next, Settings has it too). A small panel beside the region counts the seconds
   and has Stop; it is kept out of the clip. 15 frames a second, the longer side at most 960 px, the pointer drawn in; each frame

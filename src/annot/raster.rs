@@ -10,7 +10,8 @@ use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke,
 
 use super::censor;
 use super::gdi_text;
-use super::model::{self, Color, FRect, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, PtF, SPOTLIGHT_DIM};
+use super::model::{self, CODE_GROUND, Color, FRect, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, PtF, SPOTLIGHT_DIM};
+use super::text_layout::Layout;
 use crate::rect::Rect;
 use crate::snip::frame::Frame;
 
@@ -187,9 +188,9 @@ pub fn render_ordered(frame: &mut Frame, origin: (i32, i32), order: &[Item], lin
             }
             Kind::Pencil(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width, &paint(it.color, 1.0, true)),
             Kind::Marker(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width * MARKER_FACTOR, &paint(it.color, MARKER_ALPHA, true)),
-            Kind::Number { at, n, arrow, label, label_ext } => {
+            Kind::Number { at, n, arrow, label, layout, .. } => {
                 let c = local(*at);
-                let pill = model::step_label_pill(*at, it.width, label, *label_ext, false);
+                let pill = model::step_label_pill(*at, it.width, label, layout.width, false);
                 if let Some(tip) = arrow
                     && ((tip.0 - at.0).powi(2) + (tip.1 - at.1).powi(2)).sqrt() > it.width
                 {
@@ -228,27 +229,25 @@ pub fn render_ordered(frame: &mut Frame, origin: (i32, i32), order: &[Item], lin
                 if let Some(path) = pb.finish() {
                     pm.fill_path(&path, &paint(it.color, 1.0, true), FillRule::Winding, Transform::identity(), None);
                 }
-                if let Some(mask) = gdi_text::render(&n.to_string(), it.width * 1.15) {
-                    let (mw, mh) = (mask.w as f32, mask.h as f32);
-                    // (the box of the digits, not the mask's padding: the measure is the digits' width)
-                    let tw = gdi_text::measure(&n.to_string(), it.width * 1.15).unwrap_or(mw);
-                    let (x, y) = ((c.0 - tw / 2.0).round() as i32, (c.1 - mh / 2.0 + 1.0).round() as i32);
-                    blend_mask(&mut pm, &mask, (x, y), it.color.contrast());
+                let digits = gdi_text::plain(&n.to_string(), it.width * 1.15);
+                if let Some(mask) = gdi_text::render(&digits) {
+                    // (the box of the digits, not the mask's padding)
+                    let (x, y) = ((c.0 - digits.width / 2.0).round() as i32, (c.1 - mask.h as f32 / 2.0 + 1.0).round() as i32);
+                    blend_mask(&mut pm, &mask, (x - mask.left, y), it.color.contrast());
                 }
                 if pill.is_some() && !label.is_empty() {
-                    let font = model::step_label_font(it.width);
-                    if let Some(mask) = gdi_text::render(label, font) {
-                        let lx = c.0 + it.width + it.width * 0.35;
-                        let ly = c.1 - mask.h as f32 / 2.0 + 1.0;
-                        blend_mask(&mut pm, &mask, (lx.round() as i32, ly.round() as i32), it.color.contrast());
-                    }
+                    let at = (c.0 + it.width + it.width * 0.35, c.1 - layout.height / 2.0);
+                    draw_text(&mut pm, layout, at, it.color.contrast());
                 }
             }
-            Kind::Text { at, text, .. } => {
-                if let Some(mask) = gdi_text::render(text, it.width) {
-                    let at = local(*at);
-                    blend_mask(&mut pm, &mask, (at.0.round() as i32, at.1.round() as i32), it.color);
+            Kind::Text { at, bg, layout, .. } => {
+                let mut ink = it.color;
+                if *bg {
+                    rounded(&mut pm, local_rect(&it.bounds()), it.width * 0.25, &paint(it.color, 1.0, true));
+                    ink = it.color.contrast();
                 }
+                let at = local(*at);
+                draw_text(&mut pm, layout, at, ink);
             }
         }
     }
@@ -257,6 +256,41 @@ pub fn render_ordered(frame: &mut Frame, origin: (i32, i32), order: &[Item], lin
         d.copy_from_slice(&[s[2], s[1], s[0], 255]);
     }
     true
+}
+
+/// A laid out text with its letters' box at `at`: the tinted ground of the code in it, then the letters. Both sit on whole pixels, as
+/// on the screen.
+fn draw_text(pm: &mut Pixmap, text: &Layout, at: PtF, ink: Color) {
+    let at = (at.0.round(), at.1.round());
+    for row in &text.rows {
+        for run in row.runs.iter().filter(|r| r.style.code) {
+            if let Some(r) = tiny_skia::Rect::from_ltrb(at.0 + run.x, at.1 + row.top, at.0 + run.x + run.width(), at.1 + row.top + row.height) {
+                pm.fill_rect(r, &paint(ink, CODE_GROUND, false), Transform::identity(), None);
+            }
+        }
+    }
+    if let Some(mask) = gdi_text::render(text) {
+        blend_mask(pm, &mask, (at.0 as i32 - mask.left, at.1 as i32), ink);
+    }
+}
+
+/// A filled rectangle with rounded corners.
+fn rounded(pm: &mut Pixmap, r: FRect, radius: f32, paint: &Paint) {
+    let radius = radius.min(r.width() / 2.0).min(r.height() / 2.0).max(0.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(r.l + radius, r.t);
+    pb.line_to(r.r - radius, r.t);
+    pb.quad_to(r.r, r.t, r.r, r.t + radius);
+    pb.line_to(r.r, r.b - radius);
+    pb.quad_to(r.r, r.b, r.r - radius, r.b);
+    pb.line_to(r.l + radius, r.b);
+    pb.quad_to(r.l, r.b, r.l, r.b - radius);
+    pb.line_to(r.l, r.t + radius);
+    pb.quad_to(r.l, r.t, r.l + radius, r.t);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        pm.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
+    }
 }
 
 /// A piece's pixels copied with its top-left at `at`, cut to the pixmap.
@@ -417,6 +451,7 @@ mod tests {
         d.tool = tool;
         let mut it = d.new_item(kind);
         it.width = width;
+        it.relayout(false);
         it
     }
 
@@ -498,7 +533,7 @@ mod tests {
     fn a_numbered_marker_is_a_disc_with_its_digit_in_the_contrasting_colour() {
         let mut d = doc();
         d.color = Color(0xE5, 0x48, 0x4D);
-        let it = item(&mut d, Tool::Number, Kind::Number { at: (100.0, 100.0), n: 7, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, 20.0);
+        let it = item(&mut d, Tool::Number, Kind::number((100.0, 100.0), 7, None), 20.0);
         let mut f = flat(200, 200, [255, 255, 255]);
         render(&mut f, (0, 0), &[it], false);
         assert_eq!(at(&f, 100 - 17, 100), [0x4D, 0x48, 0xE5], "the disc's own colour near its edge");
@@ -512,7 +547,7 @@ mod tests {
     fn a_numbered_marker_with_arrow_paints_shaft_and_head_and_keeps_disc_intact() {
         let mut d = doc();
         d.color = Color(0xE5, 0x48, 0x4D);
-        let it = item(&mut d, Tool::Number, Kind::Number { at: (60.0, 100.0), n: 2, arrow: Some((170.0, 100.0)), label: String::new(), label_ext: (0.0, 0.0) }, 20.0);
+        let it = item(&mut d, Tool::Number, Kind::number((60.0, 100.0), 2, Some((170.0, 100.0))), 20.0);
         let mut f = flat(200, 200, [255, 255, 255]);
         render(&mut f, (0, 0), &[it], false);
         let red = [0x4D, 0x48, 0xE5];
@@ -532,7 +567,7 @@ mod tests {
     fn text_puts_ink_in_its_colour_at_its_corner_and_nowhere_else() {
         let mut d = doc();
         d.color = Color(0, 0, 255);
-        let it = item(&mut d, Tool::Text, Kind::Text { at: (30.0, 40.0), text: "Hello".into(), ext: (0.0, 0.0) }, 28.0);
+        let it = item(&mut d, Tool::Text, Kind::text((30.0, 40.0), "Hello", 1000.0), 28.0);
         let mut f = flat(200, 200, [255, 255, 255]);
         render(&mut f, (0, 0), &[it], false);
         let blue = (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| at(&f, x, y) == [255, 0, 0]).collect::<Vec<_>>();
@@ -600,8 +635,7 @@ mod tests {
         d.color = Color(0xE5, 0x48, 0x4D);
         let label = "Open".to_string();
         let r = 16.0;
-        let ext = model::text_extent(&label, model::step_label_font(r));
-        let it = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 2, arrow: None, label: label.clone(), label_ext: ext }, r);
+        let it = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 2, arrow: None, label: label.clone(), md: false, layout: Default::default() }, r);
         let mut f = flat(200, 200, [255, 255, 255]);
         render(&mut f, (0, 0), &[it], false);
         // inside the pill to the right of the disc: red fill
@@ -620,8 +654,8 @@ mod tests {
     fn step_connectors_paint_between_steps_only_when_enabled() {
         let mut d = doc();
         d.color = Color(255, 0, 0);
-        let s1 = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 1, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
-        let s2 = item(&mut d, Tool::Number, Kind::Number { at: (160.0, 100.0), n: 2, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
+        let s1 = item(&mut d, Tool::Number, Kind::number((40.0, 100.0), 1, None), 15.0);
+        let s2 = item(&mut d, Tool::Number, Kind::number((160.0, 100.0), 2, None), 15.0);
         let items = [s1, s2];
 
         let mut f_off = flat(200, 200, [255, 255, 255]);
@@ -671,10 +705,10 @@ mod tests {
                     1 => Kind::Line { a, b },
                     2 => Kind::Rect(r),
                     3 => Kind::Ellipse(r),
-                    4 => Kind::Text { at: a, text: "ab".into(), ext: model::text_extent("ab", 16.0) },
+                    4 => Kind::text(a, "ab", 1000.0),
                     5 => Kind::Pencil(vec![a, b, c]),
                     6 => Kind::Marker(vec![a, b, c]),
-                    7 | 8 => Kind::Number { at: a, n: plain.next_number(), arrow: None, label: String::new(), label_ext: (0.0, 0.0) },
+                    7 | 8 => Kind::number(a, plain.next_number(), None),
                     9 => Kind::Censor { r: small, mode: [CensorMode::Solid, CensorMode::Pixelate, CensorMode::Blur][pick(modes) as usize] },
                     10 => Kind::Piece { at: a, bitmap: model::Bitmap::new(20, 20, pixels) },
                     11 => Kind::Fill(small),
@@ -706,4 +740,50 @@ mod tests {
             assert_eq!(bad.map(|i| (i % 130, i / 130)), None, "round {round}, connectors {connect}: {:#?}", filled.items.iter().map(|i| format!("{i:?}").chars().take(200).collect::<String>()).collect::<Vec<_>>());
         }
     }
+
+    #[test]
+    fn a_background_fills_behind_letters_that_contrast_and_stay_where_they_were() {
+        let mut d = doc();
+        let red = Color(220, 30, 30);
+        let mut it = item(&mut d, Tool::Text, Kind::text((40.0, 40.0), "HIH", 500.0), 22.0);
+        it.color = red;
+        let drawn = |it: &Item| {
+            let mut f = flat(200, 200, [0, 0, 0]);
+            render(&mut f, (0, 0), std::slice::from_ref(it), false);
+            f
+        };
+        let plain = drawn(&it);
+        if let Kind::Text { bg, .. } = &mut it.kind {
+            *bg = true;
+        }
+        let filled = drawn(&it);
+        let b = it.bounds();
+        let bgr = |c: Color| [c.2, c.1, c.0];
+        assert_eq!(at(&filled, b.l as u32 + 2, ((b.t + b.b) / 2.0) as u32), bgr(red), "the box");
+        // the first pixel of the letters, inside the box's rounded corners
+        let first = |f: &Frame, want: [u8; 3]| {
+            let (xs, ys) = (b.l.ceil() as u32 + 1..b.r as u32 - 1, b.t.ceil() as u32 + 1..b.b as u32 - 1);
+            ys.flat_map(|y| xs.clone().map(move |x| (x, y))).find(|&(x, y)| at(f, x, y).iter().zip(want).all(|(a, w)| a.abs_diff(w) < 40))
+        };
+        let before = first(&plain, bgr(red));
+        assert!(before.is_some());
+        assert_eq!(before, first(&filled, bgr(red.contrast())), "switching it does not move the letters");
+    }
+
+    #[test]
+    fn every_markdown_style_shows_in_the_picture() {
+        let picture = |source: &str| {
+            let mut d = doc();
+            d.markdown = true;
+            let it = item(&mut d, Tool::Text, Kind::text((20.0, 40.0), source, 170.0), 22.0);
+            let mut f = flat(200, 200, [0, 0, 0]);
+            render(&mut f, (0, 0), &[it], false);
+            f.bgra
+        };
+        let plain = picture("word");
+        for source in ["**word**", "*word*", "~~word~~", "`word`", "# word", "## word", "### word", "- word"] {
+            assert_ne!(picture(source), plain, "{source}");
+        }
+    }
+
 }

@@ -25,6 +25,10 @@
 //!   picture: it always ends, so a helper thread beats while it runs ([`beat_during`]), and only then.
 //! * Modifier keys, Alt and Windows-key chords (Alt+Tab, Win+D), Ctrl chords other than those, function keys and media keys always
 //!   pass. AltGr counts as typing (it makes `@` and `\` on many layouts), not as Ctrl.
+//! * While a text is typed more is taken: Ctrl with A, B, E, I, the arrows, Home, End, Backspace, Delete, Enter and Insert, and
+//!   Insert itself, so that editing the text never edits the program underneath. Not typing, these pass as before.
+//! * A dead key gives its sign, not yet its letter: the sign waits here and is put together with the next character (the layout's
+//!   own dead-key state is not touched, so the program underneath is not affected). Input methods are not supported.
 //! * A key that was already down when the session began is not ours (it passes, with its repeats) until seen up once, the same rule as
 //!   the three keys above; and only a key whose press was taken has its release taken. A key the choosing grab still holds (F,
 //!   which also chose the whole screen) is down although the system does not say so: its repeats and release stay taken and do
@@ -42,6 +46,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Globalization::{NormalizationC, NormalizeString};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT};
@@ -271,6 +276,60 @@ pub struct AnnotKeys {
     /// Keys that were down when the session began: not ours until seen up.
     pre: [u64; 4],
     events: VecDeque<KeyInput>,
+    /// The sign of a dead key typed last, waiting for its letter.
+    dead: Option<char>,
+}
+
+/// What a press types in the program's layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Typed {
+    pub text: String,
+    /// `text` is the sign of a dead key: it goes with the next character.
+    pub dead: bool,
+}
+
+/// The combining mark of a dead key's sign (the layout gives the spacing sign, which normalisation does not combine).
+fn combining(sign: char) -> Option<char> {
+    Some(match sign {
+        '\u{b4}' | '\'' => '\u{301}',
+        '`' => '\u{300}',
+        '^' => '\u{302}',
+        '~' => '\u{303}',
+        '\u{a8}' | '"' => '\u{308}',
+        '\u{b0}' => '\u{30a}',
+        '\u{b8}' => '\u{327}',
+        '\u{2db}' => '\u{328}',
+        '\u{2c7}' => '\u{30c}',
+        '\u{2d8}' => '\u{306}',
+        '\u{2d9}' => '\u{307}',
+        '\u{2dd}' => '\u{30b}',
+        '\u{af}' => '\u{304}',
+        _ => return None,
+    })
+}
+
+/// What a dead key's `sign` and the character typed after it make: one character where there is one, the sign itself for a space,
+/// else both.
+fn compose(sign: char, next: &str) -> String {
+    if next == " " {
+        return sign.to_string();
+    }
+    let mut chars = next.chars();
+    if let (Some(letter), None, Some(mark)) = (chars.next(), chars.next(), combining(sign)) {
+        let mut pair = [0u16; 4];
+        let mut n = letter.encode_utf16(&mut pair).len();
+        n += mark.encode_utf16(&mut pair[n..]).len();
+        let mut out = [0u16; 8];
+        // SAFETY: both buffers are slices with their lengths
+        let len = unsafe { NormalizeString(NormalizationC, &pair[..n], Some(&mut out)) };
+        if len > 0 {
+            let made = String::from_utf16_lossy(&out[..len as usize]);
+            if made.chars().count() == 1 {
+                return made;
+            }
+        }
+    }
+    format!("{sign}{next}")
 }
 
 fn bit(set: &[u64; 4], vk: u32) -> bool {
@@ -287,12 +346,21 @@ fn set_bit(set: &mut [u64; 4], vk: u32, on: bool) {
 
 /// Whether the key is one a session takes at all (before the modifiers are looked at).
 fn annot_candidate(vk: u32) -> bool {
-    matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x20..=0x28 | 0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+    // (Insert, 0x2D, is taken only while typing; it is listed here so that its release is followed whenever it was taken)
+    matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x20..=0x28 | 0x2D | 0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
 }
 
 /// Whether the key, with these modifiers, is taken.
-fn annot_wants(vk: u32, m: Mods) -> bool {
+fn annot_wants(vk: u32, m: Mods, typing: bool) -> bool {
     if !annot_candidate(vk) || m.win || m.alt {
+        return false;
+    }
+    // while a text is typed: its editing chords too (select all, the styles, the caret by word and to the ends, deleting a word,
+    // Enter) and Insert (Ctrl+Insert copies, Shift+Insert pastes). They are kept from the program underneath also when they do nothing
+    if typing && (vk == 0x2D || (m.ctrl && matches!(vk, 0x41 | 0x42 | 0x45 | 0x49 | 0x23..=0x28 | 0x08 | 0x2E | 0x0D))) {
+        return true;
+    }
+    if vk == 0x2D {
         return false;
     }
     if m.ctrl {
@@ -320,8 +388,13 @@ impl AnnotKeys {
         set_bit(&mut self.taken, vk, true);
     }
 
+    /// A dead key's sign that is still waiting is forgotten (the typing it was made in is over).
+    pub fn drop_dead(&mut self) {
+        self.dead = None;
+    }
+
     /// One key event. Returns whether it is taken. `text` makes the characters of a press and is asked only while typing.
-    pub fn on_key(&mut self, typing: bool, vk: u32, down: bool, m: Mods, text: impl FnOnce() -> String) -> bool {
+    pub fn on_key(&mut self, typing: bool, vk: u32, down: bool, m: Mods, text: impl FnOnce() -> Typed) -> bool {
         if !annot_candidate(vk) {
             return false;
         }
@@ -336,11 +409,23 @@ impl AnnotKeys {
             // (taken only when we took its press, see `hold`)
             return bit(&self.taken, vk);
         }
-        if !annot_wants(vk, m) {
+        if !annot_wants(vk, m, typing) {
             return false;
         }
         set_bit(&mut self.taken, vk, true);
-        let text = if typing && !m.ctrl { text() } else { String::new() };
+        let typed = if typing && !m.ctrl { text() } else { Typed::default() };
+        let pending = self.dead.take();
+        let text = match (pending, typed.text.chars().next()) {
+            (None, Some(sign)) if typed.dead => {
+                self.dead = Some(sign);
+                String::new()
+            }
+            // (two dead keys in a row give both signs, as in Windows)
+            (Some(first), _) if typed.dead => format!("{first}{}", typed.text),
+            (Some(sign), Some(_)) => compose(sign, &typed.text),
+            // (a key that types nothing, Backspace and Escape among them, drops the sign)
+            _ => typed.text,
+        };
         if self.events.len() >= EVENTS_MAX {
             self.events.pop_front();
         }
@@ -408,7 +493,7 @@ fn mods_now(flags: u32) -> Mods {
 }
 
 /// The characters a key press makes in the layout of the program in front, without disturbing the layout's dead-key state.
-fn typed_text(vk: u32, scan: u32, m: Mods) -> String {
+fn typed_text(vk: u32, scan: u32, m: Mods) -> Typed {
     let mut state = [0u8; 256];
     if m.shift {
         state[usize::from(VK_SHIFT.0)] = 0x80;
@@ -428,10 +513,10 @@ fn typed_text(vk: u32, scan: u32, m: Mods) -> String {
     let mut buf = [0u16; 8];
     // flag 0x4: do not change the keyboard state (a dead key typed here must not turn into an accent in the program underneath)
     let n = unsafe { ToUnicodeEx(vk, scan, &state, &mut buf, 0x4, Some(layout)) };
-    if n <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..n as usize]).chars().filter(|c| !c.is_control()).collect()
+    // (a negative count: a dead key, with its sign in the buffer)
+    let (n, dead) = if n < 0 { (1, true) } else { (n, false) };
+    let text = String::from_utf16_lossy(&buf[..n as usize]).chars().filter(|c| !c.is_control()).collect();
+    Typed { text, dead }
 }
 
 /// The hook's decision while a session annotates. `true`: the event is taken.
@@ -562,6 +647,9 @@ impl KeyGrab {
     /// A text starts or stops being typed (then each key also carries its characters).
     pub fn set_typing(&self, typing: bool) {
         let _ = MODE.compare_exchange(if typing { 1 } else { 2 }, if typing { 2 } else { 1 }, Ordering::AcqRel, Ordering::Acquire);
+        if !typing && let Some(k) = ANNOT.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            k.drop_dead();
+        }
     }
 }
 
@@ -724,13 +812,13 @@ mod tests {
         let mut k = AnnotKeys::new(|_| false);
         // 'R' (a tool), '7', Enter, Backspace, Escape, Delete, an arrow, a space
         for vk in [0x52, 0x37, 0x0D, 0x08, 0x1B, 0x2E, 0x25, 0x20] {
-            assert!(k.on_key(false, vk, true, plain(), String::new), "{vk:#x}");
+            assert!(k.on_key(false, vk, true, plain(), Typed::default), "{vk:#x}");
         }
         assert_eq!(k.events.len(), 8);
         assert_eq!(k.events[0], KeyInput { vk: 0x52, ctrl: false, shift: false, text: String::new() });
         // their releases are taken too
-        assert!(k.on_key(false, 0x52, false, plain(), String::new));
-        assert!(!k.on_key(false, 0x52, false, plain(), String::new), "a second release is nobody's");
+        assert!(k.on_key(false, 0x52, false, plain(), Typed::default));
+        assert!(!k.on_key(false, 0x52, false, plain(), Typed::default), "a second release is nobody's");
     }
 
     #[test]
@@ -738,29 +826,29 @@ mod tests {
         let mut k = AnnotKeys::new(|_| false);
         // modifiers, function keys, media keys, the Windows key
         for vk in [0x10, 0x11, 0x12, 0x70, 0x7B, 0xAF, 0x5B] {
-            assert!(!k.on_key(false, vk, true, plain(), String::new), "{vk:#x}");
+            assert!(!k.on_key(false, vk, true, plain(), Typed::default), "{vk:#x}");
         }
         // Alt chords (Alt+Tab, Alt+F4) and Windows chords (Win+D)
-        assert!(!k.on_key(false, 0x09, true, Mods { alt: true, ..Default::default() }, String::new));
-        assert!(!k.on_key(false, 0x44, true, Mods { win: true, ..Default::default() }, String::new));
+        assert!(!k.on_key(false, 0x09, true, Mods { alt: true, ..Default::default() }, Typed::default));
+        assert!(!k.on_key(false, 0x44, true, Mods { win: true, ..Default::default() }, Typed::default));
         // Ctrl chords other than Z, Y, C, S, X, V
         for vk in [0x42, 0x57, 0x41, 0x4E, 0x09] {
-            assert!(!k.on_key(false, vk, true, ctrl(), String::new), "Ctrl+{vk:#x}");
+            assert!(!k.on_key(false, vk, true, ctrl(), Typed::default), "Ctrl+{vk:#x}");
         }
         for vk in [0x5A, 0x59, 0x43, 0x53, 0x58, 0x56] {
-            assert!(k.on_key(false, vk, true, ctrl(), String::new), "Ctrl+{vk:#x}");
+            assert!(k.on_key(false, vk, true, ctrl(), Typed::default), "Ctrl+{vk:#x}");
         }
         assert!(k.events.len() == 6 && k.events.iter().all(|e| e.ctrl));
         // and an unseen release of a passed key passes
-        assert!(!k.on_key(false, 0x57, false, plain(), String::new));
+        assert!(!k.on_key(false, 0x57, false, plain(), Typed::default));
     }
 
     #[test]
     fn a_key_held_down_when_the_session_began_is_not_ours_until_seen_up() {
         let mut k = AnnotKeys::new(|vk| vk == 0x53);
-        assert!(!k.on_key(false, 0x53, true, plain(), String::new), "the repeat of the older press goes through");
-        assert!(!k.on_key(false, 0x53, false, plain(), String::new), "and so does its release");
-        assert!(k.on_key(false, 0x53, true, plain(), String::new), "the next press is ours");
+        assert!(!k.on_key(false, 0x53, true, plain(), Typed::default), "the repeat of the older press goes through");
+        assert!(!k.on_key(false, 0x53, false, plain(), Typed::default), "and so does its release");
+        assert!(k.on_key(false, 0x53, true, plain(), Typed::default), "the next press is ours");
         assert_eq!(k.events.len(), 1);
     }
 
@@ -775,10 +863,10 @@ mod tests {
 
         let mut k = AnnotKeys::new(|_| false);
         k.hold(0x46);
-        assert!(k.on_key(false, 0x46, true, plain(), String::new), "its repeat must not reach the program underneath");
-        assert!(k.on_key(false, 0x46, false, plain(), String::new), "nor its release, whose press that program never saw");
+        assert!(k.on_key(false, 0x46, true, plain(), Typed::default), "its repeat must not reach the program underneath");
+        assert!(k.on_key(false, 0x46, false, plain(), Typed::default), "nor its release, whose press that program never saw");
         assert!(k.events.is_empty(), "and it picks no tool");
-        assert!(k.on_key(false, 0x46, true, plain(), String::new));
+        assert!(k.on_key(false, 0x46, true, plain(), Typed::default));
         assert_eq!(k.events.len(), 1, "the next press is a key like any other");
     }
 
@@ -786,12 +874,12 @@ mod tests {
     fn text_is_made_only_while_typing_and_never_for_a_ctrl_chord() {
         let mut k = AnnotKeys::new(|_| false);
         assert!(k.on_key(false, 0x41, true, plain(), || panic!("not typing: no characters are made")));
-        assert!(k.on_key(true, 0x41, true, plain(), || "a".to_string()));
+        assert!(k.on_key(true, 0x41, true, plain(), || typed("a")));
         assert!(k.on_key(true, 0x5A, true, ctrl(), || panic!("a chord types nothing")));
         let texts: Vec<_> = k.events.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, vec!["", "a", ""]);
         // AltGr is typing, not a chord
-        assert!(k.on_key(true, 0x51, true, Mods { altgr: true, ..Default::default() }, || "@".to_string()));
+        assert!(k.on_key(true, 0x51, true, Mods { altgr: true, ..Default::default() }, || typed("@")));
         assert_eq!(k.events.back().unwrap().text, "@");
     }
 
@@ -799,7 +887,7 @@ mod tests {
     fn the_queue_is_bounded() {
         let mut k = AnnotKeys::new(|_| false);
         for _ in 0..EVENTS_MAX + 40 {
-            k.on_key(false, 0x41, true, plain(), String::new);
+            k.on_key(false, 0x41, true, plain(), Typed::default);
         }
         assert_eq!(k.events.len(), EVENTS_MAX);
     }
@@ -844,4 +932,77 @@ mod tests {
         assert_eq!(live_mode(), 0);
         assert!(take_events().is_empty());
     }
+
+    fn typed(s: &str) -> Typed {
+        Typed { text: s.into(), dead: false }
+    }
+
+    fn dead(sign: &str) -> Typed {
+        Typed { text: sign.into(), dead: true }
+    }
+
+    #[test]
+    fn editing_chords_are_taken_only_while_typing_and_alt_and_windows_chords_never() {
+        let chords = [0x41, 0x42, 0x45, 0x49, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x08, 0x2E, 0x0D, 0x2D];
+        for vk in chords {
+            assert!(annot_wants(vk, ctrl(), true), "Ctrl+{vk:#x} while typing");
+            assert!(!annot_wants(vk, ctrl(), false), "Ctrl+{vk:#x} not typing");
+            assert!(!annot_wants(vk, Mods { alt: true, ..ctrl() }, true));
+            assert!(!annot_wants(vk, Mods { win: true, ..ctrl() }, true));
+        }
+        assert!(annot_wants(0x2D, plain(), true), "Insert, and Shift+Insert");
+        assert!(!annot_wants(0x2D, plain(), false));
+        // Ctrl+W stays the program's also while typing
+        assert!(!annot_wants(0x57, ctrl(), true));
+        // an Insert taken while typing has its release taken even when the typing is over by then
+        let mut k = AnnotKeys::new(|_| false);
+        assert!(k.on_key(true, 0x2D, true, ctrl(), Typed::default));
+        assert!(k.on_key(false, 0x2D, false, plain(), Typed::default));
+    }
+
+    fn texts(k: &AnnotKeys) -> String {
+        k.events.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    fn press(k: &mut AnnotKeys, vk: u32, what: Typed) {
+        assert!(k.on_key(true, vk, true, plain(), move || what));
+        k.on_key(true, vk, false, plain(), Typed::default);
+    }
+
+    #[test]
+    fn a_dead_key_goes_with_the_next_character() {
+        let mut k = AnnotKeys::new(|_| false);
+        press(&mut k, 0xDD, dead("\u{b4}"));
+        press(&mut k, 0x45, typed("e"));
+        assert_eq!(texts(&k), "é");
+        let mut k = AnnotKeys::new(|_| false);
+        press(&mut k, 0xDD, dead("`"));
+        press(&mut k, 0x20, typed(" "));
+        assert_eq!(texts(&k), "`");
+        let mut k = AnnotKeys::new(|_| false);
+        press(&mut k, 0xDD, dead("\u{b4}"));
+        press(&mut k, 0x58, typed("5"));
+        assert_eq!(texts(&k), "\u{b4}5", "no such letter: both");
+        let mut k = AnnotKeys::new(|_| false);
+        press(&mut k, 0xDD, dead("^"));
+        press(&mut k, 0xDD, dead("^"));
+        assert_eq!(texts(&k), "^^");
+    }
+
+    #[test]
+    fn escape_backspace_and_the_end_of_typing_drop_a_waiting_sign() {
+        for vk in [0x1B, 0x08, 0x25] {
+            let mut k = AnnotKeys::new(|_| false);
+            press(&mut k, 0xDD, dead("\u{b4}"));
+            press(&mut k, vk, Typed::default());
+            press(&mut k, 0x45, typed("e"));
+            assert_eq!(texts(&k), "e", "after {vk:#x}");
+        }
+        let mut k = AnnotKeys::new(|_| false);
+        press(&mut k, 0xDD, dead("\u{b4}"));
+        k.drop_dead();
+        press(&mut k, 0x45, typed("e"));
+        assert_eq!(texts(&k), "e");
+    }
+
 }

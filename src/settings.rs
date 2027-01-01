@@ -126,6 +126,8 @@ pub struct Settings {
     pub auto_ocr: bool,
     /// A pinned picture has no line around it (issue 21).
     pub pin_borderless: bool,
+    /// Texts and marker labels read a small markdown set (`annot/markup.rs`). Off by default: every sign is shown as typed.
+    pub markdown: bool,
 }
 
 pub const DEFAULT_QUALITY: u8 = 90;
@@ -152,6 +154,7 @@ impl Default for Settings {
             ocr_language: String::new(),
             auto_ocr: false,
             pin_borderless: false,
+            markdown: false,
         }
     }
 }
@@ -219,6 +222,9 @@ impl Settings {
         if let Some(v) = table.get("pin_borderless").and_then(|v| v.as_bool()) {
             s.pin_borderless = v;
         }
+        if let Some(v) = table.get("markdown").and_then(|v| v.as_bool()) {
+            s.markdown = v;
+        }
         Ok(s)
     }
 
@@ -244,6 +250,7 @@ impl Settings {
         t.insert("ocr_language".into(), self.ocr_language.clone().into());
         t.insert("auto_ocr".into(), self.auto_ocr.into());
         t.insert("pin_borderless".into(), self.pin_borderless.into());
+        t.insert("markdown".into(), self.markdown.into());
         t.to_string()
     }
 
@@ -379,7 +386,7 @@ mod tests {
 
     #[test]
     fn it_round_trips() {
-        let s = Settings { save_dir: r"D:\shots".into(), sub_folder_on: true, sub_folder: r"%y\%mo".into(), last_save_as_dir: r"E:\other".into(), autosave: true, instant: true, snip_loupe: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true };
+        let s = Settings { save_dir: r"D:\shots".into(), sub_folder_on: true, sub_folder: r"%y\%mo".into(), last_save_as_dir: r"E:\other".into(), autosave: true, instant: true, snip_loupe: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true, markdown: true };
         assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
     }
 
@@ -459,4 +466,12 @@ mod tests {
         let missing = Settings { last_save_as_dir: r"Z:\definitely-does-not-exist-hypersnip".into(), save_dir: r"C:\Fallback".into(), ..Settings::default() };
         assert_eq!(missing.save_as_initial_dir(), Some(PathBuf::from(r"C:\Fallback")));
     }
+    #[test]
+    fn markdown_is_off_until_switched_on() {
+        assert!(!Settings::default().markdown);
+        let on = Settings { markdown: true, ..Settings::default() };
+        assert!(Settings::parse(&on.to_toml()).unwrap().markdown);
+        assert!(!Settings::parse("markdown = \"yes\"").unwrap().markdown, "a wrong value is the default");
+    }
+
 }
