@@ -299,6 +299,23 @@ pub fn split_for_fill<'a>(items: &'a [Item], links: &[Link]) -> (Vec<&'a Item>, 
     (items(under), items(over))
 }
 
+/// Makes a background fill's pixels (BGRA, `w` wide, the top-left at `at`) clear where a magnifying glass of `under`, the lower part of
+/// [`split_for_fill`], is drawn. Such a glass stays live under the fill: pixels taken from it would go on showing, enlarged, what is
+/// hidden under its middle later. Returns whether the fill still changes anything.
+pub fn clear_glasses(bgra: &mut [u8], w: u32, at: PtF, under: &[&Item]) -> bool {
+    let glasses = || under.iter().filter_map(|i| if let Kind::Lens { at } = i.kind { Some((at, i.width + lens_ring(i.width) / 2.0 + 1.0)) } else { None });
+    let mut changes = false;
+    for (i, p) in bgra.chunks_exact_mut(4).enumerate().filter(|(_, p)| p[3] != 0) {
+        let (x, y) = (at.0 + (i % w as usize) as f32 + 0.5, at.1 + (i / w as usize) as f32 + 0.5);
+        if glasses().any(|(c, r)| (x - c.0).powi(2) + (y - c.1).powi(2) <= r * r) {
+            p[3] = 0;
+        } else {
+            changes = true;
+        }
+    }
+    changes
+}
+
 /// Where in [`paint_order`] each arrow between numbered markers goes (before the item at the index): under the markers, but over what
 /// changed the picture before the later of its two markers was made, so that only what covers the picture after that covers the arrow
 /// too. An arrow with a marker that is not in `order` is left out.
@@ -442,7 +459,10 @@ fn parts_of(it: &Item) -> Vec<Part> {
 pub fn dim_at(order: &[&Item]) -> Option<usize> {
     let first = order.iter().position(|i| matches!(i.kind, Kind::Spotlight(_)))?;
     let changed = order.iter().rposition(|i| i.kind.is_picture()).map_or(0, |i| i + 1);
-    Some(first.max(changed))
+    // (what was made before a cover is dimmed with it, also when a fill lifted it: the ids tell)
+    let cover = order.iter().filter(|i| i.kind.covers()).map(|i| i.id).max();
+    let older = order.iter().rposition(|i| cover.is_some_and(|c| i.id <= c)).map_or(0, |i| i + 1);
+    Some(first.max(changed).max(older))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1150,14 +1170,14 @@ impl Doc {
     pub fn top_hit(&self, p: PtF) -> Option<u32> {
         let tol = self.tolerance();
         // (a hole or an eraser stroke is not picked up, and neither is what lies under it)
-        let (ix, it) = self.items.iter().enumerate().rev().find(|(_, i)| i.hit(p, tol))?;
-        // (nor what a background fill has covered, see `filled_over`)
-        // (a fill puts a spotlight after the censors made inside it: they are still the ones picked up)
+        let (mut ix, mut it) = self.items.iter().enumerate().rev().find(|(_, i)| i.hit(p, tol))?;
+        // (a fill puts a spotlight after the newer things that stayed below: they are still on top of it, and hit first)
         if matches!(it.kind, Kind::Spotlight(_))
-            && let Some(censor) = self.items.iter().rev().find(|i| matches!(i.kind, Kind::Censor { .. }) && i.id > it.id && i.hit(p, tol))
+            && let Some(newer) = self.items[..ix].iter().enumerate().rev().find(|(_, i)| i.id > it.id && i.hit(p, tol))
         {
-            return Some(censor.id);
+            (ix, it) = newer;
         }
+        // (nor what a background fill has covered, see `filled_over`)
         (!self.filled_over(ix) && !matches!(it.kind, Kind::Fill(_) | Kind::Erase(_))).then_some(it.id)
     }
 
@@ -1276,12 +1296,17 @@ impl Doc {
 
     /// A background in a new colour (the changed pixels of `bitmap`, its top-left at `at`) is put on the picture, under the
     /// drawings (see [`split_for_fill`]): one step.
+    #[cfg(test)]
     pub fn recolour(&mut self, at: PtF, bitmap: Arc<Bitmap>) {
         self.finish_edit();
+        let (under, over) = split_for_fill(&self.items, &self.links());
+        let (under, over) = (under.into_iter().cloned().collect(), over.into_iter().cloned().collect());
+        self.recolour_between(at, bitmap, under, over);
+    }
+
+    /// The same with the two parts of the items, as [`split_for_fill`] made them for the picture the bitmap comes from.
+    pub fn recolour_between(&mut self, at: PtF, bitmap: Arc<Bitmap>, under: Vec<Item>, over: Vec<Item>) {
         self.push_undo();
-        let links = self.links();
-        let (under, over) = split_for_fill(&self.items, &links);
-        let (under, over): (Vec<Item>, Vec<Item>) = (under.into_iter().cloned().collect(), over.into_iter().cloned().collect());
         self.items = under;
         self.push_item(Kind::Recolour { at, bitmap }, self.color);
         self.items.extend(over);
@@ -1657,6 +1682,19 @@ mod tests {
         for _ in 0..2 {
             assert_eq!((d.top_hit((40.0, 40.0)), d.top_hit((80.0, 80.0))), (Some(censor), Some(spot)));
             d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+        }
+    }
+
+    #[test]
+    fn a_censor_under_a_later_piece_or_stroke_is_not_picked_up_through_a_spotlight() {
+        for cover in [Kind::Piece { at: (30.0, 30.0), bitmap: Bitmap::new(20, 20, vec![255; 1600]) }, Kind::Erase(vec![(40.0, 40.0)])] {
+            let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+            for kind in [Kind::Spotlight(FRect { l: 10.0, t: 10.0, r: 90.0, b: 90.0 }), Kind::Censor { r: FRect { l: 30.0, t: 30.0, r: 50.0, b: 50.0 }, mode: CensorMode::Solid }, cover] {
+                let it = d.new_item(kind);
+                d.add(it);
+            }
+            d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+            assert_eq!(d.top_hit((40.0, 40.0)), None, "the cover is part of the filled picture, and so is what lies under it");
         }
     }
 

@@ -66,17 +66,23 @@ impl Annot {
         let seed = ((from.0.floor() as i32 - sel.left).clamp(0, sel.width() - 1), (from.1.floor() as i32 - sel.top).clamp(0, sel.height() - 1));
         let within = within.map(|r| Rect::new(r.l as i32 - sel.left, r.t as i32 - sel.top, r.r as i32 - sel.left, r.b as i32 - sel.top));
         // (a big picture may take seconds, and the keys must not go to the program underneath meanwhile)
-        let changed = beat_during(|| {
+        let made = beat_during(|| {
             // (without the drawings and glasses that go on top of the fill: they are not filled, and the page under them is)
-            let f = self.composite_of(sources, sel, model::split_for_fill(&self.doc.items, &self.doc.links()).0)?;
-            recolour(&f.bgra, f.width, f.height, seed, within, self.doc.color)
+            let (under, over) = model::split_for_fill(&self.doc.items, &self.doc.links());
+            // (nor the glasses that stay below: the fill leaves their place free, see `clear_glasses`)
+            let picture = under.iter().filter(|i| !matches!(i.kind, Kind::Lens { .. })).copied().collect();
+            let f = self.composite_of(sources, sel, picture)?;
+            let mut r = recolour(&f.bgra, f.width, f.height, seed, within, self.doc.color)?;
+            let at = ((sel.left + r.area.left) as f32, (sel.top + r.area.top) as f32);
+            let own = |part: Vec<&Item>| part.into_iter().cloned().collect::<Vec<Item>>();
+            model::clear_glasses(&mut r.bgra, r.area.width() as u32, at, &under).then(|| (r, at, own(under), own(over)))
         });
-        let Some(r) = changed else { return false };
+        let Some((r, at, under, over)) = made else { return false };
         let bitmap = Bitmap::new(r.area.width() as u32, r.area.height() as u32, r.bgra);
         if self.register(&bitmap).is_none() {
             return false;
         }
-        self.doc.recolour(((sel.left + r.area.left) as f32, (sel.top + r.area.top) as f32), bitmap);
+        self.doc.recolour_between(at, bitmap, under, over);
         true
     }
 
@@ -791,6 +797,52 @@ mod tests {
             assert!(p[1] >= 250, "({x}, {y}): {p:?}");
         }
         assert_eq!(a.doc.top_hit((25.0, 25.0)).filter(|i| *i == id), None);
+    }
+
+    #[test]
+    fn a_censor_made_after_a_fill_hides_what_a_partly_covered_glass_enlarged() {
+        let page = || vec![Source::from_frame(Rect::new(0, 0, 100, 100), Frame::filled(100, 100, BACK)).unwrap()];
+        let every = Some(FRect { l: 0.0, t: 0.0, r: 100.0, b: 100.0 });
+        for within in [None, every] {
+            let shown = [sources(), page()].map(|src| {
+                let mut a = annot();
+                put(&mut a, Kind::Lens { at: (25.0, 25.0) }, Color(0, 0, 255), 16.0);
+                // (over the glass's edge only: the glass stays below the fill)
+                rub(&mut a, &[(41.0, 25.0)], 6.0);
+                a.doc.color = Color(0, 255, 0);
+                assert!(a.fill(&src, (2.5, 2.5), within));
+                put(&mut a, Kind::Censor { r: SQUARE, mode: CensorMode::Solid }, Color(255, 0, 255), 1.0);
+                export(&a, &src)
+            });
+            for (x, y) in (0..100).flat_map(|y| (0..100).map(move |x| (x, y))) {
+                assert_eq!(shown[0].pixel(x, y), shown[1].pixel(x, y), "{within:?}: the square can be told at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fill_inside_a_partly_covered_glass_changes_nothing_and_is_no_step() {
+        let (src, mut a) = (sources(), annot());
+        put(&mut a, Kind::Lens { at: (60.0, 60.0) }, Color(0, 0, 255), 16.0);
+        rub(&mut a, &[(76.0, 60.0)], 6.0);
+        let (before, steps) = (a.doc.items.clone(), a.doc.undo_depth());
+        a.doc.color = Color(0, 255, 0);
+        assert!(!a.fill(&src, (58.0, 58.0), Some(FRect { l: 55.0, t: 55.0, r: 65.0, b: 65.0 })));
+        assert_eq!((a.doc.items.clone(), a.doc.undo_depth()), (before, steps));
+    }
+
+    #[test]
+    fn what_a_spotlight_dims_stays_dimmed_after_a_fill() {
+        let (src, mut a) = (sources(), annot());
+        put(&mut a, Kind::Spotlight(FRect { l: 60.0, t: 60.0, r: 90.0, b: 90.0 }), Color(0, 0, 0), 1.0);
+        put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
+        rub(&mut a, &[(80.0, 10.0)], 6.0);
+        put(&mut a, Kind::Line { a: (15.0, 70.0), b: (45.0, 70.0) }, Color(0, 0, 255), 3.0);
+        let before = export(&a, &src);
+        assert_ne!(before.pixel(30, 50), before.pixel(30, 70), "one is dimmed");
+        fill_page(&mut a, &src);
+        let f = export(&a, &src);
+        assert_eq!((f.pixel(30, 50), f.pixel(30, 70)), (before.pixel(30, 50), before.pixel(30, 70)));
     }
 
     #[test]

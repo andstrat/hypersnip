@@ -640,9 +640,12 @@ mod tests {
         // the same drawings with and without a fill that paints the picture it was made from, in many random snips: whatever the fill
         // moved over or left under covers and censors, now and for what is drawn later, the picture must stay the same
         fn fill_as_it_is(d: &mut Doc) {
-            let under: Vec<Item> = model::split_for_fill(&d.items, &d.links()).0.into_iter().cloned().collect();
+            let items = d.items.clone();
+            let under = model::split_for_fill(&items, &d.links()).0;
+            let picture: Vec<Item> = under.iter().filter(|i| !matches!(i.kind, Kind::Lens { .. })).map(|i| (*i).clone()).collect();
             let mut f = flat(130, 130, [230, 220, 210]);
-            assert!(render_ordered(&mut f, (0, 0), &under, &d.links_in(&under)));
+            assert!(render_ordered(&mut f, (0, 0), &picture, &d.links_in(&picture)));
+            model::clear_glasses(&mut f.bgra, 130, (0.0, 0.0), &under);
             d.recolour((0.0, 0.0), model::Bitmap::new(130, 130, f.bgra));
         }
         let mut seed = 7u32;
@@ -661,7 +664,9 @@ mod tests {
                 let r = FRect::from_pts(a, b);
                 let small = FRect::from_pts(a, (a.0 + 30.0, a.1 + 20.0));
                 let pixels = (0..20 * 20).flat_map(|i| [(i % 251) as u8, 90, 200, 255]).collect();
-                let kind = match pick(15) {
+                // (a blur over the edge of a glass mixes the glass in, and a fill leaves glasses out: only a solid censor is the same)
+                let modes = if plain.items.iter().any(|i| matches!(i.kind, Kind::Lens { .. })) { 1 } else { 3 };
+                let kind = match pick(16) {
                     0 => Kind::Arrow { a, b },
                     1 => Kind::Line { a, b },
                     2 => Kind::Rect(r),
@@ -670,21 +675,17 @@ mod tests {
                     5 => Kind::Pencil(vec![a, b, c]),
                     6 => Kind::Marker(vec![a, b, c]),
                     7 | 8 => Kind::Number { at: a, n: plain.next_number(), arrow: None, label: String::new(), label_ext: (0.0, 0.0) },
-                    9 => Kind::Censor { r: small, mode: [CensorMode::Solid, CensorMode::Pixelate, CensorMode::Blur][pick(3) as usize] },
+                    9 => Kind::Censor { r: small, mode: [CensorMode::Solid, CensorMode::Pixelate, CensorMode::Blur][pick(modes) as usize] },
                     10 => Kind::Piece { at: a, bitmap: model::Bitmap::new(20, 20, pixels) },
                     11 => Kind::Fill(small),
                     12 => Kind::Erase(vec![a, (a.0 + 15.0, a.1 + 9.0)]),
                     13 => Kind::Lens { at: a },
+                    14 => Kind::Spotlight(r),
                     _ => {
                         fill_as_it_is(&mut filled);
                         continue;
                     }
                 };
-                // (a partly covered glass is filled as it looks then: it does not show what is hidden later, as a live one does)
-                let filled_glass = filled.items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. })).is_some_and(|at| filled.items[..at].iter().any(|i| matches!(i.kind, Kind::Lens { .. })));
-                if filled_glass && kind.hides() {
-                    continue;
-                }
                 let width = match kind {
                     Kind::Lens { .. } | Kind::Text { .. } => 16.0,
                     Kind::Number { .. } | Kind::Erase(_) | Kind::Censor { .. } => 8.0,
