@@ -827,7 +827,8 @@ impl Doc {
         self.area = None;
         self.nudged = None;
         self.edit_fresh = false;
-        if self.selected.is_some_and(|id| !self.items.iter().any(|i| i.id == id)) {
+        // (gone, or covered by a fill that came back: the arrow keys and Delete must not act on it)
+        if self.selected.is_some_and(|id| self.items.iter().position(|i| i.id == id).is_none_or(|ix| self.filled_over(ix))) {
             self.selected = None;
         }
     }
@@ -857,16 +858,27 @@ impl Doc {
     /// The item `id` is now `item` (a drag of it; the history step is the caller's).
     pub fn replace_item(&mut self, id: u32, item: Item) {
         let Some(ix) = self.items.iter().position(|i| i.id == id) else { return };
-        let censor = matches!(item.kind, Kind::Censor { .. });
         self.items[ix] = item;
-        // (a fill is a stencil, clear where the text was: a censor left under it would not hide text it is moved onto)
-        if censor
-            && let Some(last) = self.items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. }))
+        self.censor_over_fills(id);
+    }
+
+    /// Call after any change to an item: a censor goes after the last background fill. A fill is a stencil made from the picture of
+    /// its time, clear where the text was and opaque with the censor as it was then: a censor left under it would not hide text it is
+    /// moved onto, and strengthened, traces of the weaker one would stay on top of it.
+    fn censor_over_fills(&mut self, id: u32) {
+        let Some(ix) = self.items.iter().position(|i| i.id == id && matches!(i.kind, Kind::Censor { .. })) else { return };
+        if let Some(last) = self.items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. }))
             && last > ix
         {
             let it = self.items.remove(ix);
             self.items.insert(last, it);
         }
+    }
+
+    /// Whether the item at `ix` is a piece or a glass from before a background fill. It is part of the filled picture: moved, it
+    /// would slide under the fill and leave a ghost.
+    fn filled_over(&self, ix: usize) -> bool {
+        matches!(self.items[ix].kind, Kind::Piece { .. } | Kind::Lens { .. }) && self.items[ix + 1..].iter().any(|i| matches!(i.kind, Kind::Recolour { .. }))
     }
 
     /// The handle of the snip's own rectangle near `p`, if any (the nearest of the eight, within reach).
@@ -915,9 +927,8 @@ impl Doc {
         let tol = self.tolerance();
         // (a hole or an eraser stroke is not picked up, and neither is what lies under it)
         let (ix, it) = self.items.iter().enumerate().rev().find(|(_, i)| i.hit(p, tol))?;
-        // (nor a piece or a glass from before a background fill: moved, it would slide under the fill and leave a ghost)
-        let filled_over = matches!(it.kind, Kind::Piece { .. } | Kind::Lens { .. }) && self.items[ix + 1..].iter().any(|i| matches!(i.kind, Kind::Recolour { .. }));
-        (!filled_over && !matches!(it.kind, Kind::Fill(_) | Kind::Erase(_))).then_some(it.id)
+        // (nor what a background fill has covered, see `filled_over`)
+        (!self.filled_over(ix) && !matches!(it.kind, Kind::Fill(_) | Kind::Erase(_))).then_some(it.id)
     }
 
     /// The width a new item of the current tool gets.
@@ -1092,6 +1103,7 @@ impl Doc {
             if let Some(i) = self.item_mut(id) {
                 i.color = c;
             }
+            self.censor_over_fills(id);
         }
     }
 
@@ -1118,6 +1130,7 @@ impl Doc {
                     _ => {}
                 }
             }
+            self.censor_over_fills(id);
         }
     }
 
@@ -1130,6 +1143,7 @@ impl Doc {
             if let Some(Item { kind: Kind::Censor { mode, .. }, .. }) = self.item_mut(id) {
                 *mode = m;
             }
+            self.censor_over_fills(id);
         }
     }
 
@@ -1324,6 +1338,47 @@ mod tests {
         let moved = d.item(censor).unwrap().moved((40.0, 0.0));
         d.replace_item(censor, moved);
         assert_eq!(paint_order(&d.items).last().unwrap().id, censor);
+    }
+
+    #[test]
+    fn a_censor_changed_after_a_fill_goes_over_it() {
+        type Change = fn(&mut Doc);
+        let changes: [(&str, Change); 3] = [
+            ("mode", |d| d.set_censor_mode(CensorMode::Solid)),
+            ("size", |d| d.set_size(2)),
+            ("colour", |d| d.set_color(Color(9, 9, 9))),
+        ];
+        for (what, change) in changes {
+            let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+            d.tool = Tool::Censor;
+            let censor = d.new_item(Kind::Censor { r: FRect { l: 10.0, t: 10.0, r: 30.0, b: 30.0 }, mode: CensorMode::Pixelate });
+            let censor = d.add(censor);
+            d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+            d.selected = Some(censor);
+            // (what is chosen already changes nothing, so nothing moves)
+            d.set_censor_mode(CensorMode::Pixelate);
+            d.set_size(1);
+            d.set_color(Color(1, 2, 3));
+            assert_eq!(d.items[0].id, censor, "{what}: still under the fill");
+            change(&mut d);
+            assert_eq!(paint_order(&d.items).last().unwrap().id, censor, "{what}");
+            d.undo();
+            assert_eq!(d.items[0].id, censor, "{what}: one step back, under the fill again");
+        }
+    }
+
+    #[test]
+    fn a_redone_fill_lets_go_of_a_piece_or_a_glass_it_covers() {
+        for kind in [Kind::Piece { at: (60.0, 60.0), bitmap: Bitmap::new(10, 10, vec![255; 400]) }, Kind::Lens { at: (60.0, 60.0) }] {
+            let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+            let under = d.new_item(kind);
+            let under = d.add(under);
+            d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+            d.undo();
+            d.selected = Some(under);
+            d.redo();
+            assert_eq!(d.selected, None);
+        }
     }
 
     #[test]
