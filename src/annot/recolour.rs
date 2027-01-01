@@ -15,6 +15,8 @@ pub const TOLERANCE: u8 = 4;
 const EDGE_REACH: i32 = 2;
 /// How far from an edge pixel the colour it is blended with is looked for.
 const INK_REACH: i32 = 3;
+/// A channel in which the ink lies no further than this from the background says too little about how much ink covers a pixel.
+const NARROW_SPAN: f32 = 32.0;
 
 /// The pixels a fill changes.
 pub struct Recoloured {
@@ -100,40 +102,58 @@ pub fn recolour(bgra: &[u8], w: u32, h: u32, seed: (i32, i32), within: Option<Re
         if !(0..3).all(between) {
             return None;
         }
-        // each channel on its own, because ClearType colours each on its own
+        // each channel on its own, because ClearType colours each on its own. Where the ink shares (nearly) the background's value,
+        // as red ink on white does in red, the channel with the widest span tells the coverage instead, or the ink's colour is lost.
+        let span = |c: usize| f32::from(ink[c]) - f32::from(from[c]);
+        let coverage = |c: usize| if span(c) == 0.0 { 0.0 } else { ((f32::from(p[c]) - f32::from(from[c])) / span(c)).clamp(0.0, 1.0) };
+        let widest = (0..3).max_by(|&a, &b| span(a).abs().total_cmp(&span(b).abs()))?;
         Some(std::array::from_fn(|c| {
-            let span = f32::from(ink[c]) - f32::from(from[c]);
-            let a = if span == 0.0 { 0.0 } else { ((f32::from(p[c]) - f32::from(from[c])) / span).clamp(0.0, 1.0) };
+            let a = coverage(if span(c).abs() <= NARROW_SPAN { widest } else { c });
             (f32::from(p[c]) + (1.0 - a) * (f32::from(to[c]) - f32::from(from[c]))).round().clamp(0.0, 255.0) as u8
         }))
     };
 
-    let mut changed = Vec::new();
-    let mut area = Rect::default();
+    // nothing further than the edge reach from a filled pixel can change, so the rest is not looked at
+    let mut filled = Rect::default();
     for y in bounds.top..bounds.bottom {
         for x in bounds.left..bounds.right {
-            let new = if matched[index(x, y)] { Some(to) } else { blended(x, y) };
-            if let Some(new) = new.filter(|&n| n != pixel(x, y)) {
-                changed.push((x, y, new));
-                area = area.union(&Rect::new(x, y, x + 1, y + 1));
+            if matched[index(x, y)] {
+                filled = filled.union(&Rect::new(x, y, x + 1, y + 1));
             }
         }
     }
-    if changed.is_empty() {
+    if filled.is_empty() {
+        return None;
+    }
+    let near = Rect::new(filled.left - EDGE_REACH, filled.top - EDGE_REACH, filled.right + EDGE_REACH, filled.bottom + EDGE_REACH)
+        .intersect(&bounds);
+
+    let mut out = Vec::with_capacity(near.width() as usize * near.height() as usize * 4);
+    let mut area = Rect::default();
+    for y in near.top..near.bottom {
+        for x in near.left..near.right {
+            let old = pixel(x, y);
+            let new = if matched[index(x, y)] { Some(to) } else { blended(x, y) };
+            let new = new.filter(|&n| n != old);
+            if new.is_some() {
+                area = area.union(&Rect::new(x, y, x + 1, y + 1));
+            }
+            let [b, g, r] = new.unwrap_or(old);
+            out.extend_from_slice(&[b, g, r, if new.is_some() { 255 } else { 0 }]);
+        }
+    }
+    if area.is_empty() {
         return None;
     }
 
-    let mut out = Vec::with_capacity(area.width() as usize * area.height() as usize * 4);
-    for y in area.top..area.bottom {
-        for x in area.left..area.right {
-            let [b, g, r] = pixel(x, y);
-            out.extend_from_slice(&[b, g, r, 0]);
-        }
+    // cut down to the changed pixels, in place
+    let row = area.width() as usize * 4;
+    for y in 0..area.height() {
+        let start = ((area.top - near.top + y) * near.width() + (area.left - near.left)) as usize * 4;
+        out.copy_within(start..start + row, y as usize * row);
     }
-    for (x, y, [b, g, r]) in changed {
-        let i = ((y - area.top) as usize * area.width() as usize + (x - area.left) as usize) * 4;
-        out[i..i + 4].copy_from_slice(&[b, g, r, 255]);
-    }
+    out.truncate(area.height() as usize * row);
+    out.shrink_to_fit();
     Some(Recoloured { area, bgra: out })
 }
 
@@ -168,7 +188,7 @@ mod tests {
         (r.bgra[i + 3] == 255).then(|| [r.bgra[i + 2], r.bgra[i + 1], r.bgra[i]])
     }
 
-    /// A white ring (a letter "o") on the page, its hole showing the page.
+    /// A black ring (a letter "o") on the page, its hole showing the page.
     fn ring() -> Vec<u8> {
         picture(20, 20, &[(Rect::new(5, 5, 15, 15), [0, 0, 0]), (Rect::new(8, 8, 12, 12), PAGE)])
     }
@@ -240,6 +260,46 @@ mod tests {
         assert!(recolour(&ring(), 20, 20, (0, 0), None, Color(245, 245, 245)).is_none());
         assert!(recolour(&ring(), 20, 20, (-1, 0), None, NEW).is_none(), "a start outside");
         assert!(recolour(&[0; 8], 20, 20, (0, 0), None, NEW).is_none(), "a buffer of the wrong size");
+    }
+
+    /// What the middle of a 1 px upright line of `line` on `ground` becomes when the ground turns `to`; `None` if it stays.
+    fn line_on(ground: [u8; 3], line: [u8; 3], to: Color) -> Option<[u8; 3]> {
+        let b = picture(11, 5, &[(Rect::new(0, 0, 11, 5), ground), (Rect::new(5, 0, 6, 5), line)]);
+        at(&recolour(&b, 11, 5, (0, 0), None, to).unwrap(), 5, 2)
+    }
+
+    /// The same for the half-covered pixel between `ground` on the left and `ink` on the right.
+    fn edge_of(ground: [u8; 3], half: [u8; 3], ink: [u8; 3], to: Color) -> [u8; 3] {
+        let b = picture(12, 5, &[(Rect::new(0, 0, 4, 5), ground), (Rect::new(4, 0, 5, 5), half), (Rect::new(5, 0, 12, 5), ink)]);
+        at(&recolour(&b, 12, 5, (0, 0), None, to).unwrap(), 4, 2).unwrap()
+    }
+
+    fn close(got: [u8; 3], want: [u8; 3]) {
+        assert!((0..3).all(|c| got[c].abs_diff(want[c]) <= 2), "got {got:?}, want {want:?}");
+    }
+
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const NAVY: Color = Color(20, 30, 60);
+
+    #[test]
+    fn a_thin_red_line_keeps_its_red() {
+        assert_eq!(line_on(WHITE, [255, 0, 0], NAVY), None);
+    }
+
+    #[test]
+    fn a_soft_red_edge_keeps_its_red() {
+        close(edge_of(WHITE, [255, 127, 127], [255, 0, 0], NAVY), [137, 15, 30]);
+    }
+
+    #[test]
+    fn a_soft_blue_edge_keeps_its_blue() {
+        close(edge_of(WHITE, [127, 127, 255], [0, 0, 255], NAVY), [10, 15, 157]);
+        close(edge_of([0, 0, 255], [127, 127, 255], WHITE, Color(200, 0, 0)), [227, 127, 127]);
+    }
+
+    #[test]
+    fn a_channel_the_ink_nearly_shares_with_the_background_follows_the_others() {
+        close(edge_of(WHITE, [255, 127, 127], [254, 0, 0], NAVY), [137, 15, 30]);
     }
 
     #[test]
