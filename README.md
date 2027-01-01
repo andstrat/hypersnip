@@ -33,7 +33,8 @@ are planned. It can already record short GIF clips (described below); longer rec
   selected piece too; Delete empties the area). The eraser (E) brushes over picture and drawings, its size set by the three sizes.
   Both leave the colour around the place, and everything stays inside the snip. The fill tool (F) recolours a background: a click
   fills the connected area, a drag replaces the colour where it started everywhere in the box, so start the drag on the colour to
-  replace. Text keeps its colour; drawings stay on top. The arrow keys move the chosen area or piece by a
+  replace. A click leaves the insides of letters like "o"; a drag recolours them too. Text keeps its colour; drawings stay on top.
+  The arrow keys move the chosen area or piece by a
   pixel (Shift: ten), and while the cut-out tool is on, a loupe beside the pointer shows where exactly the edges go. Before there is
   an area, and while one is being dragged out, the arrow keys move the pointer by a picture pixel.
   The magnifying glass (G) puts an enlarged disc of what is under it into the picture. For detail work the wheel (or Ctrl+Plus /
