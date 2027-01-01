@@ -152,8 +152,22 @@ pub fn recolour(bgra: &[u8], w: u32, h: u32, seed: (i32, i32), within: Option<Re
             around(x, y, INK_REACH).map(|(x, y)| pixel(x, y)[c]).max_by_key(|v| v.abs_diff(from[c])).unwrap_or(p[c])
         });
         let whole = |q: [u8; 3]| (0..3).all(|c| beyond(q, parts, c) >= -slack);
+        // (or two colours lie side by side, each with a pure ink of its own. Around a stroke that is crisp or smoothed in grey, each
+        // pixel is an even mix of its ink and the background in all channels, which it never is around a ClearType stem)
+        let even = |x: i32, y: i32| {
+            let q = pixel(x, y);
+            let span = |c: usize| f32::from(q[c]) - f32::from(from[c]);
+            let widest = (0..3).fold(0, |a, b| if span(b).abs() > span(a).abs() { b } else { a });
+            !alike(q, from)
+                && around(x, y, 1).map(|(x, y)| pixel(x, y)).all(|n| {
+                    let share = (f32::from(n[widest]) - f32::from(from[widest])) / span(widest);
+                    share <= 1.0 && (0..3).all(|c| (f32::from(from[c]) + share * span(c) - f32::from(n[c])).abs() <= f32::from(TOLERANCE))
+                })
+        };
         let ink = if whole(furthest) {
             furthest
+        } else if let Some((x, y)) = around(x, y, 1).filter(|&(x, y)| even(x, y)).max_by_key(|&(x, y)| distance(pixel(x, y))) {
+            pixel(x, y)
         } else {
             let partly = |x: i32, y: i32| around(x, y, 1).any(|(i, j)| (0..3).any(|c| beyond(pixel(i, j), pixel(x, y), c) > slack));
             block(x, y, WIDE_INK_REACH.0, WIDE_INK_REACH.1)
@@ -470,5 +484,43 @@ mod tests {
         let marks = [(Rect::new(10, 5, 30, 20), WHITE), (Rect::new(10, 5, 11, 6), [250; 3]), (Rect::new(11, 5, 12, 6), [254; 3])];
         let r = recolour(&picture(30, 20, &marks), 30, 20, (0, 0), None, NEW).unwrap();
         assert!(at(&r, 10, 5).is_some_and(|c| c[0] < 200), "{:?}", at(&r, 10, 5));
+    }
+
+    #[test]
+    fn thin_lines_of_two_colours_side_by_side_keep_them() {
+        let (red, blue) = ([185, 28, 28], [29, 78, 216]);
+        for gap in 1..=3 {
+            // (with black beside them, which is as far from the page as both together, and without)
+            for black in [false, true] {
+                let mut marks = vec![(Rect::new(8, 3, 9, 13), red), (Rect::new(9 + gap, 3, 10 + gap, 13), blue)];
+                if black {
+                    marks.push((Rect::new(18, 3, 19, 13), [17, 17, 17]));
+                }
+                let r = recolour(&picture(30, 16, &marks), 30, 16, (0, 0), None, Color(30, 41, 59)).unwrap();
+                for y in 3..13 {
+                    assert_eq!((at(&r, 8, y), at(&r, 9 + gap, y)), (None, None), "gap {gap}, black {black}, row {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn softly_drawn_lines_of_two_colours_side_by_side_keep_them() {
+        // each line: a half-covered pixel, a full one, a half-covered one
+        let lines = |ground: [u8; 3]| {
+            let half = |ink: [u8; 3]| std::array::from_fn(|c| ((u16::from(ground[c]) + u16::from(ink[c])) / 2) as u8);
+            let (red, blue) = ([185, 28, 28], [29, 78, 216]);
+            let upright = |x: i32, c: [u8; 3]| (Rect::new(x, 3, x + 1, 13), c);
+            let marks = [(Rect::new(0, 0, 30, 16), ground), upright(8, half(red)), upright(9, red), upright(10, half(red))];
+            picture(30, 16, &[&marks[..], &[upright(12, half(blue)), upright(13, blue), upright(14, half(blue))]].concat())
+        };
+        let (old, want) = (lines(PAGE), lines([30, 41, 59]));
+        let r = recolour(&old, 30, 16, (0, 0), None, Color(30, 41, 59)).unwrap();
+        for (x, y) in (7..16).flat_map(|x| (3..13).map(move |y| (x, y))) {
+            let i = ((y * 30 + x) * 4) as usize;
+            let got = at(&r, x, y).unwrap_or([old[i + 2], old[i + 1], old[i]]);
+            // (the blue ink is 29 from the page in blue, so a rounded level there is some six on the new colour)
+            assert!((0..3).all(|c| got[c].abs_diff(want[i + 2 - c]) <= 6), "({x}, {y}): {got:?}");
+        }
     }
 }
