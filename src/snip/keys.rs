@@ -1,11 +1,12 @@
-//! The keys of the snip overlay (Escape, Tab, F), taken away from the program under it.
+//! The keys of the snip overlay (Escape, Tab, F, the arrows), taken away from the program under it.
 //!
 //! The overlay's windows never take the keyboard (see `place.rs`), so the program the user was in still has it. Reading a key from the
 //! keyboard's state only OBSERVES it: the same Escape would also cancel the dialog, abandon the rename or leave the full-screen video
-//! underneath, and a Tab would move that program's focus. So while an overlay is up this holds a low-level keyboard hook that does two
-//! things with THREE keys: it reports a fresh press of a plain Escape (cancel), Tab (snap to windows on or off) or F (the whole
-//! screen) to the snip, and it swallows that press (and its repeats and its release) so that nobody else sees it. Every other key, and
-//! these keys with Ctrl, Alt or a Windows key down (Alt+Tab is the system's), pass untouched; nothing is recorded.
+//! underneath, and a Tab would move that program's focus. So while an overlay is up this holds a low-level keyboard hook for SEVEN
+//! keys. It reports a fresh press of a plain Escape (cancel), Tab (snap to windows on or off) or F (the whole screen) to the snip, it
+//! counts the four arrows (with or without Shift) as steps of the pointer, repeats included, and it swallows each press (and its
+//! repeats and its release) so that nobody else sees it. Every other key, and these keys with Ctrl, Alt or a Windows key down (Alt+Tab
+//! is the system's), pass untouched; nothing is recorded.
 //!
 //! The hook has a thread of its own (a hook is called on the thread that installed it, and a busy interface thread would hold up the
 //! keyboard of the whole system), exists only while a [`KeyGrab`] is alive, and goes with it. A key that is already down when the
@@ -33,7 +34,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -56,16 +57,25 @@ pub enum Key {
     Tab,
     /// The whole screen (F).
     Full,
+    /// The arrows move the pointer while a region is chosen. Unlike the three above they repeat, and are counted by [`take_steps`].
+    Left,
+    Up,
+    Right,
+    Down,
 }
 
 impl Key {
-    pub const ALL: [Key; 3] = [Key::Escape, Key::Tab, Key::Full];
+    pub const ALL: [Key; 7] = [Key::Escape, Key::Tab, Key::Full, Key::Left, Key::Up, Key::Right, Key::Down];
 
     fn vk(self) -> u32 {
         match self {
             Key::Escape => u32::from(VK_ESCAPE.0),
             Key::Tab => 0x09,
             Key::Full => 0x46,
+            Key::Left => 0x25,
+            Key::Up => 0x26,
+            Key::Right => 0x27,
+            Key::Down => 0x28,
         }
     }
 
@@ -126,7 +136,7 @@ impl KeyState {
     }
 }
 
-type States = [KeyState; 3];
+type States = [KeyState; 7];
 
 static STATE: Mutex<Option<States>> = Mutex::new(None);
 /// One bit per key (by [`Key::index`]) pressed since the last [`take_pressed`].
@@ -142,6 +152,36 @@ pub fn active() -> bool {
 pub fn take_pressed() -> Vec<Key> {
     let bits = PRESSED.swap(0, Ordering::AcqRel);
     Key::ALL.into_iter().filter(|k| bits & (1 << k.index()) != 0).collect()
+}
+
+/// How far the arrows have asked the pointer to go since the last [`take_steps`], screen pixels.
+static STEP_X: AtomicI32 = AtomicI32::new(0);
+static STEP_Y: AtomicI32 = AtomicI32::new(0);
+
+/// The arrows' steps since the last call (and forgets them).
+pub fn take_steps() -> (i32, i32) {
+    (STEP_X.swap(0, Ordering::AcqRel), STEP_Y.swap(0, Ordering::AcqRel))
+}
+
+/// For the debug build's test script: as if the arrows had asked for this.
+pub fn add_steps(d: (i32, i32)) {
+    STEP_X.fetch_add(d.0, Ordering::AcqRel);
+    STEP_Y.fetch_add(d.1, Ordering::AcqRel);
+}
+
+/// A key message the hook has taken: a press of an arrow, and every repeat of it, is a step of one pixel, with Shift ten.
+fn note_arrow(msg: u32, vk: u32, shift: bool) {
+    if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        return;
+    }
+    let n = if shift { 10 } else { 1 };
+    match Key::of_vk(vk) {
+        Some(Key::Left) => add_steps((-n, 0)),
+        Some(Key::Up) => add_steps((0, -n)),
+        Some(Key::Right) => add_steps((n, 0)),
+        Some(Key::Down) => add_steps((0, n)),
+        _ => {}
+    }
 }
 
 /// What a hook call does, from the message and the key's data, over `states`. Split from the system call so that a test can feed it.
@@ -391,6 +431,9 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     }
     // SAFETY: `lp` is what the system gave a low-level keyboard hook
     if unsafe { taken(code, wp, lp, || !(mod_down(VK_CONTROL.0) || mod_down(VK_LWIN.0) || mod_down(VK_RWIN.0))) } {
+        // SAFETY: a key that was taken had its data
+        let vk = unsafe { (*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode };
+        note_arrow(wp.0 as u32, vk, mod_down(VK_SHIFT.0));
         return LRESULT(1);
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
@@ -403,7 +446,7 @@ pub struct KeyGrab {
 }
 
 impl KeyGrab {
-    /// INSTALLS A SYSTEM-WIDE KEYBOARD HOOK for the three keys. `None` when it could not be installed (the snip then looks at the
+    /// INSTALLS A SYSTEM-WIDE KEYBOARD HOOK for the keys of [`Key`]. `None` when it could not be installed (the snip then looks at the
     /// keyboard's state for Escape, which also reaches the program underneath, and has no Tab or F) or when one is already running.
     pub fn start() -> Option<KeyGrab> {
         if ACTIVE.swap(true, Ordering::AcqRel) {
@@ -411,6 +454,7 @@ impl KeyGrab {
         }
         *STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Key::ALL.map(|k| KeyState::new(mod_down(k.vk() as u16))));
         PRESSED.store(0, Ordering::Release);
+        take_steps();
         let (tx, rx) = std::sync::mpsc::channel::<Option<u32>>();
         let spawned = std::thread::Builder::new().name("hypersnip-keys".into()).spawn(move || {
             // (a hook that answers late holds up the keys of every hook after it in the chain)
@@ -464,6 +508,7 @@ impl KeyGrab {
     pub fn begin_annotate(&self) {
         *ANNOT.lock().unwrap_or_else(|p| p.into_inner()) = Some(AnnotKeys::new(key_down_now));
         PRESSED.store(0, Ordering::Release);
+        take_steps();
         beat();
         MODE.store(1, Ordering::Release);
     }
@@ -535,11 +580,11 @@ mod tests {
     }
 
     fn fresh() -> States {
-        [KeyState::new(false); 3]
+        [KeyState::new(false); 7]
     }
 
     #[test]
-    fn the_hook_decides_only_for_its_three_keys_and_only_for_key_messages() {
+    fn the_hook_decides_only_for_its_own_keys_and_only_for_key_messages() {
         let mut s = fresh();
         // other keys, in every message: untouched
         for vk in [0x41u32, 0x0D, 0x2E, 0x1B + 1, 0x45, 0x47] {
@@ -557,6 +602,23 @@ mod tests {
             // a Ctrl or Windows key down
             assert_eq!(handle(&mut s, WM_KEYDOWN, key.vk(), 0, false).1, PASS);
         }
+    }
+
+    #[test]
+    fn a_held_arrow_steps_with_every_repeat_and_shift_makes_it_ten() {
+        // (the counters are shared: no other test presses arrows)
+        take_steps();
+        let mut s = fresh();
+        for shift in [false, false, true] {
+            assert!(handle(&mut s, WM_KEYDOWN, Key::Right.vk(), 0, true).1.swallow);
+            note_arrow(WM_KEYDOWN, Key::Right.vk(), shift);
+        }
+        note_arrow(WM_KEYDOWN, Key::Up.vk(), false);
+        note_arrow(WM_KEYUP, Key::Right.vk(), false);
+        note_arrow(WM_KEYDOWN, Key::Tab.vk(), false);
+        assert_eq!(take_steps(), (12, -1));
+        assert_eq!(take_steps(), (0, 0));
+        assert_eq!(handle(&mut s, WM_KEYDOWN, Key::Left.vk(), 0, false).1, PASS, "Ctrl or Windows with an arrow is the system's");
     }
 
     #[test]

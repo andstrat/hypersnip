@@ -53,6 +53,22 @@ fn centred(across: &Rect, y: i32, w: f32, h: f32, scale: f32) -> Rect {
     Rect::new(left, y, left + dw, y + dh)
 }
 
+/// Where a loupe of `side` goes in a window of `window` size: `away` below and right of the pointer `at`, else the next corner that
+/// has room and does not meet `avoid` (left, top, right, bottom). All in the window's logical px.
+pub fn beside(at: (f32, f32), side: f32, away: f32, window: (f32, f32), avoid: (f32, f32, f32, f32)) -> (f32, f32) {
+    let (right, left, below, above) = (at.0 + away, at.0 - away - side, at.1 + away, at.1 - away - side);
+    let free = |&(l, t): &(f32, f32)| {
+        let clear = l + side <= avoid.0 || l >= avoid.2 || t + side <= avoid.1 || t >= avoid.3;
+        l >= 0.0 && t >= 0.0 && l + side <= window.0 && t + side <= window.1 && clear
+    };
+    [(right, below), (right, above), (left, below), (left, above)].into_iter().find(free).unwrap_or_else(|| {
+        // no corner (the pointer is above a bar at the top of the window): past the bar, and never out of the window
+        let l = if right + side <= window.0 { right } else { left };
+        let t = if avoid.3 + away + side <= window.1 { avoid.3 + away } else { avoid.1 - away - side };
+        (l.clamp(0.0, (window.0 - side).max(0.0)), t.clamp(0.0, (window.1 - side).max(0.0)))
+    })
+}
+
 /// The toolbar, `width` logical px wide: centred at the top of the monitor.
 pub fn toolbar_rect(m: &Monitor, width: f32) -> Rect {
     let s = scale_of(m);
@@ -587,5 +603,19 @@ mod tests {
         assert_eq!(r.width(), (ANNOT_BAR_W * 1.5) as i32);
         assert_eq!(r.top, 300 + 18);
         assert!(r.left >= -2880 && r.right <= 0);
+    }
+
+    #[test]
+    fn a_loupe_takes_the_first_corner_with_room_that_the_bar_does_not_cover() {
+        let window = (1000.0, 800.0);
+        let none = (0.0, 0.0, 0.0, 0.0);
+        assert_eq!(beside((100.0, 100.0), 200.0, 20.0, window, none), (120.0, 120.0));
+        assert_eq!(beside((100.0, 700.0), 200.0, 20.0, window, none), (120.0, 480.0), "no room below");
+        assert_eq!(beside((900.0, 100.0), 200.0, 20.0, window, none), (680.0, 120.0), "no room to the right");
+        // above a bar at the top, where no corner is free: under the bar, on the screen
+        let bar = (300.0, 20.0, 700.0, 70.0);
+        assert_eq!(beside((400.0, 5.0), 200.0, 20.0, window, bar), (420.0, 90.0));
+        assert_eq!(beside((995.0, 5.0), 200.0, 20.0, window, bar), (775.0, 25.0), "right of the bar: left of the pointer");
+        assert_eq!(beside((310.0, 300.0), 200.0, 20.0, window, (300.0, 320.0, 700.0, 370.0)), (330.0, 80.0), "the bar is below: above it");
     }
 }

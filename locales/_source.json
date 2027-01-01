@@ -702,6 +702,18 @@
   "en": "WebP is saved without loss, so the quality does not apply to it"
  },
  {
+  "id": "68408a7e",
+  "key": "Magnifying glass while choosing a region",
+  "tr": "Magnifying glass while choosing a region",
+  "en": "Magnifying glass while choosing a region"
+ },
+ {
+  "id": "b8f7a74b",
+  "key": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.",
+  "tr": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.",
+  "en": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way."
+ },
+ {
   "id": "09c17f20",
   "key": "Copy snips as files",
   "tr": "Copy snips as files",

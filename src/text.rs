@@ -65,6 +65,13 @@ pub fn snip_name() -> &'static str {
     t!("Screen snip")
 }
 
+pub fn snip_loupe() -> &'static str {
+    t!("Magnifying glass while choosing a region")
+}
+pub fn snip_loupe_hint() -> &'static str {
+    t!("Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.")
+}
+
 // The settings window
 pub fn settings_title() -> &'static str {
     t!("hypersnip settings")

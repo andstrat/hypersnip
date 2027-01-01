@@ -16,6 +16,8 @@ are planned. It can already record short GIF clips (described below); longer rec
 * Region, window under the pointer (snapping, Tab turns it off), whole screen (F), over every monitor; copy to the clipboard,
   save to a folder as PNG, JPEG or WebP. With "Copy snips as files" on (Settings) the clipboard gets the file in that format
   instead of a full-size picture; the last 20 snips are kept for it in `%TEMP%\HyperSnip\snips`.
+* Pixel-exact regions: the arrow keys move the pointer by a pixel (Shift: ten), also while you drag, and with "Magnifying glass
+  while choosing a region" on (Settings) a loupe beside the pointer shows the pixels around it.
 * After a snip: hypersnip's own notice, a Windows notification, or nothing (Settings). A click on the Windows notification opens
   the snip again with the drawing tools, from the popup and from the notification centre: Windows starts the notification
   activator registered for it (`HKCU\Software\Classes\CLSID\{D69668B0-B015-4375-87AF-A75F08D825E3}`, `hypersnip.exe

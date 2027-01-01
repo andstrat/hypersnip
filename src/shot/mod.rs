@@ -38,6 +38,7 @@
 //! | `plan.rs` | pure: where the toolbar and the notice go, what is dimmed, the notice's words and rules, the Escape edge |
 //! | `finish.rs` | the cut, the formats, the clipboard and the file, over a clipboard trait |
 //! | `overlay.rs` | the window of one monitor |
+//! | `loupe.rs` | the pixels around the pointer, large, while a region is chosen |
 //! | `toolbar.rs` | Region / Window / Screen and the close button |
 //! | `notice.rs` | "Copied to the clipboard" and Save |
 //! | `bar.rs` | the glass and the fill the toolbar and the notice share |
@@ -49,6 +50,7 @@ mod annot_bar;
 mod annotate;
 mod bar;
 mod finish;
+mod loupe;
 mod notice;
 mod ocr_view;
 mod overlay;
@@ -557,6 +559,10 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
                     } else {
                         Vec::new()
                     };
+                    let steps = crate::snip::keys::take_steps();
+                    if steps != (0, 0) {
+                        step_pointer(steps, cx);
+                    }
                     for key in pressed {
                         match key {
                             Key::Escape => {
@@ -564,6 +570,8 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
                                 return false;
                             }
                             Key::Tab => toggle_snap(cx),
+                            // (counted as steps, below)
+                            Key::Left | Key::Up | Key::Right | Key::Down => {}
                             Key::Full => {
                                 if full_screen(cx) {
                                     return false;
@@ -650,6 +658,16 @@ fn toggle_snap(cx: &mut App) {
     }
 }
 
+/// The arrows while the region is being chosen: the pointer itself goes `d` screen pixels further (within the screens), and the mouse
+/// move this makes is what the model hears, as from the hand.
+fn step_pointer(d: (i32, i32), cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let limit = state.read(cx).model.limit();
+    let Some(at) = crate::win::pointer::position() else { return };
+    let to = ((at.0 + d.0).clamp(limit.left, limit.right - 1), (at.1 + d.1).clamp(limit.top, limit.bottom - 1));
+    cx.defer(move |_| crate::win::pointer::move_to(to));
+}
+
 /// One step of the debug build's test script (`testhook`), through the functions a key or a click calls.
 #[cfg(debug_assertions)]
 pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
@@ -661,6 +679,7 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
             cx.notify();
         }),
         Step::Tab => toggle_snap(cx),
+        Step::Arrows(dx, dy) => crate::snip::keys::add_steps((dx, dy)),
         Step::Full => {
             full_screen(cx);
         }

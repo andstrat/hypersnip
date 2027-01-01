@@ -125,6 +125,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Picture format", "Picture format"),
     ("JPEG quality", "JPEG quality"),
     ("WebP is saved without loss, so the quality does not apply to it", "WebP is saved without loss, so the quality does not apply to it"),
+    ("Magnifying glass while choosing a region", "Magnifying glass while choosing a region"),
+    ("Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.", "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way."),
     ("Copy snips as files", "Copy snips as files"),
     ("In the picture format above. Off: copied as a full-size picture. Some programs, like Paint, can't paste a file", "In the picture format above. Off: copied as a full-size picture. Some programs, like Paint, can't paste a file"),
     ("Hotkey", "Hotkey"),

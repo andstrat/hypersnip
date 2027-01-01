@@ -23,6 +23,8 @@ use crate::rect::Rect;
 pub enum Step {
     Point(i32, i32),
     Tab,
+    /// The arrow keys while the region is being chosen, as one sum of steps.
+    Arrows(i32, i32),
     Full,
     /// The wheel at a screen point, this many notches (0: not zoomed).
     Zoom((i32, i32), i8),
@@ -112,6 +114,10 @@ pub fn parse(text: &str) -> Vec<Step> {
                 ("paste", _) => Some(Step::Command(Command::Paste)),
                 ("nudge", _) => match nums(arg).as_slice() {
                     [x, y] => Some(Step::Command(Command::Nudge(*x, *y))),
+                    _ => None,
+                },
+                ("arrows", _) => match nums(arg).as_slice() {
+                    [x, y] => Some(Step::Arrows(*x, *y)),
                     _ => None,
                 },
                 ("save", _) => Some(Step::Command(Command::Save)),

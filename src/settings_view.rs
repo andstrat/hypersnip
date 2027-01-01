@@ -541,6 +541,12 @@ impl Render for SettingsView {
                         switch("instant", s.instant, &look, cx, |this, cx| this.change(cx, |s| s.instant = !s.instant)),
                     ))
                     .child(row(
+                        text::snip_loupe(),
+                        Some(text::snip_loupe_hint()),
+                        &look,
+                        switch("snip_loupe", s.snip_loupe, &look, cx, |this, cx| this.change(cx, |s| s.snip_loupe = !s.snip_loupe)),
+                    ))
+                    .child(row(
                         text::sound(),
                         Some(text::sound_hint()),
                         &look,

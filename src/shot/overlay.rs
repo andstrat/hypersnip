@@ -17,7 +17,7 @@ use crate::rect::Rect;
 use crate::snip::geom::{self, Pt};
 use crate::snip::model::{self, Outcome};
 
-use super::{Ptr, State, annotate, plan};
+use super::{Ptr, State, annotate, loupe, plan};
 
 /// How dark the dim is: black at this opacity over the frozen picture.
 const DIM: f32 = 0.5;
@@ -174,7 +174,7 @@ impl Render for OverlayView {
                     let clip = Bounds::new(from, gpui_kit::size(to.x - from.x, to.y - from.y));
                     let zoomed = a.zoom() > 1.0;
                     let mut layers = vec![annotate::layer(a, a.view(&m), clip, w, h, accent_colour, zoomed.then_some(st.sources.as_slice()))];
-                    layers.extend(self.pointer.and_then(|p| loupe(a, &m, p, (w, h), &st.sources, accent_colour)));
+                    layers.extend(self.pointer.and_then(|p| cut_out_loupe(a, &m, p, (w, h), &st.sources, accent_colour)));
                     let handles = if zoomed { Vec::new() } else { annotate::sel_handles(&a.doc, m, accent_colour) };
                     (m, Some(a.doc.sel), st.model.limit(), st.model.mode(), false, true, Some(layers), handles)
                 }
@@ -203,6 +203,16 @@ impl Render for OverlayView {
             let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(accent(cx));
             let thing = !annotating && (mode == model::Mode::Window || (mode == model::Mode::Region && !dragging));
             root = root.child(if thing { outline.border_4() } else { outline.border_1() });
+        }
+        // Choosing a region: the pixels around the pointer, on whichever monitor it is (during a drag the events stay with the window it
+        // began in). (Before the size label, which stays readable over it.)
+        let wanted = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.snip_loupe);
+        if wanted && !annotating && mode == model::Mode::Region && (dragging || self.pointer.is_some()) {
+            let st = self.state.read(cx);
+            if let Some(p) = st.model.pointer().filter(|p| m.rect.contains(p.0, p.1)) {
+                let bar = plan::toolbar_rect(&m, plan::toolbar_width(super::toolbar::labels_width(cx)));
+                root = root.children(loupe::element(&m, p, &st.sources, target.filter(|_| dragging), (w, h), bar, accent_colour));
+            }
         }
         if let Some(r) = target {
             // the label goes to the overlay that holds its corner
@@ -275,7 +285,7 @@ fn wheel_lines() -> f32 {
 
 /// The loupe of the cut-out tool: the picture around the pointer, much closer, in a box beside it. It helps to put the area's edges on
 /// the right pixels; it is never in the file. Its side follows the three sizes.
-fn loupe(a: &Annot, m: &Monitor, at: Point<Pixels>, window: (f32, f32), sources: &[Source], accent: Hsla) -> Option<Div> {
+fn cut_out_loupe(a: &Annot, m: &Monitor, at: Point<Pixels>, window: (f32, f32), sources: &[Source], accent: Hsla) -> Option<Div> {
     const SIDES: [f32; 3] = [140.0, 200.0, 280.0];
     const CLOSER: f32 = 4.0;
     const AWAY: f32 = 28.0;
@@ -288,15 +298,12 @@ fn loupe(a: &Annot, m: &Monitor, at: Point<Pixels>, window: (f32, f32), sources:
         return None;
     }
     let side = SIDES[a.doc.size.min(2)];
-    // below and right of the pointer, else the next corner with room that the tool bar does not cover (the bar is a window of its
-    // own and lies over this one)
+    // (the bar is a window of its own and lies over this one)
     let base = annotate::View::of(m);
     let bar = plan::annot_bar_rect(&a.doc.sel, m);
     let (bl, bt) = ((bar.left as f32 - base.left) / base.scale, (bar.top as f32 - base.top) / base.scale);
     let (br, bb) = ((bar.right as f32 - base.left) / base.scale, (bar.bottom as f32 - base.top) / base.scale);
-    let (right, left, below, above) = (x + AWAY, x - AWAY - side, y + AWAY, y - AWAY - side);
-    let free = |&(l, t): &(f32, f32)| l >= 0.0 && t >= 0.0 && l + side <= window.0 && t + side <= window.1 && (l + side <= bl || l >= br || t + side <= bt || t >= bb);
-    let (l, t) = [(right, below), (right, above), (left, below), (left, above)].into_iter().find(free).unwrap_or((right, above));
+    let (l, t) = plan::beside((x, y), side, AWAY, window, (bl, bt, br, bb));
     let clip = Bounds::new(point(px(l), px(t)), gpui_kit::size(px(side), px(side)));
     let view = a.view(m).closer(CLOSER, a.to_doc(screen), (l + side / 2.0, t + side / 2.0));
     let line = |left: f32, top: f32, w: f32, h: f32| div().absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).bg(accent);
