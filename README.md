@@ -27,11 +27,13 @@ are planned. It can already record short GIF clips (described below); longer rec
   `%y\%mon` (date and time, running number, random, computer and user name; an Insert menu lists them). Off by default.
 * Annotate before copying: after a region (or window, or screen) is chosen it stays editable (handles, drag to move) and a bar
   appears beside it: select, arrow, line, rectangle, ellipse, text, pencil, marker, numbered marker, censor (pixelate / blur / solid),
-  spotlight, crop, colour picker; colours, three sizes, undo / redo, copy, save. Keys: X A L R O T P M N B G E H C I S pick a tool,
+  spotlight, crop, colour picker, fill; colours, three sizes, undo / redo, copy, save. Keys: X A L R O T P M N B G E H C I S F pick a tool,
   Ctrl+Z / Ctrl+Shift+Z, Ctrl+C, Ctrl+S, Enter (copy, or copy and save per the setting), Delete, Shift (straight lines, squares), Esc.
   To rearrange the picture, drag an area with the cut-out tool (X) and drag it elsewhere, or Ctrl+X / Ctrl+C / Ctrl+V it (a
   selected piece too; Delete empties the area). The eraser (E) brushes over picture and drawings, its size set by the three sizes.
-  Both leave the colour around the place, and everything stays inside the snip. The arrow keys move the chosen area or piece by a
+  Both leave the colour around the place, and everything stays inside the snip. The fill tool (F) recolours a background: a click
+  fills the connected area, a drag replaces the colour where it started everywhere in the box, so start the drag on the colour to
+  replace. Text keeps its colour; drawings stay on top. The arrow keys move the chosen area or piece by a
   pixel (Shift: ten), and while the cut-out tool is on, a loupe beside the pointer shows where exactly the edges go. Before there is
   an area, and while one is being dragged out, the arrow keys move the pointer by a picture pixel.
   The magnifying glass (G) puts an enlarged disc of what is under it into the picture. For detail work the wheel (or Ctrl+Plus /
