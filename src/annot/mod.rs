@@ -8,6 +8,7 @@
 //! | `gesture.rs` | press / move / release by tool: draw, pick, move, resize, crop, number, type, pick a colour | pure, through the model |
 //! | `input.rs` | a key (virtual-key code, Ctrl, Shift, typed characters) to a command | pure |
 //! | `censor.rs` | pixelate, blur, solid over a rectangle of BGRA bytes | pure |
+//! | `recolour.rs` | which pixels a background fill changes, soft edges included | pure |
 //! | `raster.rs` | the export: censors on the captured pixels, then tiny-skia for the shapes and a GDI mask for the text | pixels checked |
 //! | `gdi_text.rs` | the text's coverage mask and width from Windows' GDI | the mask's ink |
 //!
@@ -32,3 +33,4 @@ pub mod gesture;
 pub mod input;
 pub mod model;
 pub mod raster;
+pub mod recolour;
