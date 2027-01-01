@@ -8,19 +8,28 @@ use crate::rect::Rect;
 /// screenshots are lossless.
 pub const TOLERANCE: u8 = 4;
 
-/// How far from a filled pixel a soft edge is looked for. Wide, because in tightly set ClearType text ("ill") every pixel between the
-/// stems is tinted, so the nearest one in the plain background colour can be this far away.
-const EDGE_REACH: u8 = 6;
-/// Up to here a soft edge follows the fill even through a thin stem or wall, so that the insides of letters a click leaves get no
-/// coloured rim. Further away it may belong to a walled-off patch instead.
-const SURE_REACH: u8 = 2;
+/// How far from a filled pixel a soft edge is looked for, even through a thin stem or wall (so that the insides of letters a click
+/// leaves get no coloured rim).
+const EDGE_REACH: u8 = 2;
+/// The same in ClearType text: in tightly set text ("ill") every pixel between the stems is tinted, so the nearest one in the plain
+/// background colour can be this far away.
+const TEXT_EDGE_REACH: u8 = 6;
 /// How far from an edge pixel the colour it is blended with is looked for.
 const INK_REACH: i32 = 3;
-/// How far across and down it is looked for where only parts of it are nearer: a few letters, and the height of one.
-const WIDE_INK_REACH: (i32, i32) = (12, 8);
-/// A channel in which the ink lies no further than this from the background says too little about how much ink covers a pixel. Small,
-/// because blue text on light grey is only some 30 apart in blue, and ClearType still covers that channel on its own.
-const NARROW_SPAN: f32 = 16.0;
+/// How far across and down it is looked for in ClearType text where only parts of it are nearer: a few letters, and the height of one.
+const TEXT_INK_REACH: (i32, i32) = (12, 8);
+/// A channel in which the ink lies no further than this from the background says too little about how much ink covers a pixel.
+const NARROW_SPAN: f32 = 32.0;
+/// The same in ClearType text. Smaller, because blue text on light grey is only some 30 apart in blue, and ClearType still covers
+/// that channel on its own.
+const TEXT_NARROW_SPAN: f32 = 16.0;
+/// How far across and down a pixel's surroundings are looked at to tell whether it is ClearType text.
+const TEXT_BLOCK: (i32, i32) = (4, 1);
+/// It is where the coverage changes across the border of two pixels at most by this share of what it changes from one pixel to the
+/// next. In ClearType text it is about a third, in everything else (photos, icons, text smoothed in grey) about all of it.
+const TEXT_BORDER_SHARE: f32 = 0.7;
+/// Less change than this, in whole coverages, is no text.
+const TEXT_LEAST_CHANGE: f32 = 0.5;
 
 /// The pixels a fill changes.
 pub struct Recoloured {
@@ -87,23 +96,19 @@ pub fn recolour(bgra: &[u8], w: u32, h: u32, seed: (i32, i32), within: Option<Re
 
     // How many steps (diagonal ones too) each pixel is from the nearest one that `is` true for, 255 beyond the edge reach. The first
     // steps go anywhere, the others only on from a soft pixel: text on a panel does not stand on the page beside the panel.
-    let steps_from = |is: &dyn Fn(i32, i32) -> bool| {
-        let mut steps = vec![u8::MAX; w as usize * h as usize];
-        let mut last = Vec::new();
-        for y in 0..height {
-            for x in 0..width {
-                if is(x, y) {
-                    steps[index(x, y)] = 0;
-                    if around(x, y, 1).any(|(x, y)| !is(x, y)) {
-                        last.push((x, y));
-                    }
-                }
-            }
-        }
-        for step in 1..=EDGE_REACH {
+    let steps_from = |is: &[bool]| {
+        let mut steps: Vec<u8> = is.iter().map(|&is| if is { 0 } else { u8::MAX }).collect();
+        // (the four sides are enough: of two pixels that touch by a corner only, one has the other kind at its side)
+        let beside = |x: i32, y: i32| {
+            let sides = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)];
+            sides.into_iter().any(|(x, y)| picture.contains(x, y) && !is[index(x, y)])
+        };
+        let all = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let mut last: Vec<_> = all.filter(|&(x, y)| is[index(x, y)] && beside(x, y)).collect();
+        for step in 1..=TEXT_EDGE_REACH {
             let mut next = Vec::new();
             for (x, y) in last {
-                if step > SURE_REACH && flat(x, y) {
+                if step > EDGE_REACH && flat(x, y) {
                     continue;
                 }
                 for (x, y) in around(x, y, 1) {
@@ -117,18 +122,41 @@ pub fn recolour(bgra: &[u8], w: u32, h: u32, seed: (i32, i32), within: Option<Re
         }
         steps
     };
-    let to_filled = steps_from(&|x, y| matched[index(x, y)]);
-    // the background's colour that the fill did not reach: walled off, as the inside of an "o" is after a click
-    let to_walled = steps_from(&|x, y| !matched[index(x, y)] && bounds.contains(x, y) && alike(pixel(x, y), from));
+    let to_filled = steps_from(&matched);
+    // the background's colour that a click did not reach: walled off, as the inside of an "o" is (a box reaches all of it)
+    let to_walled = within.is_none().then(|| {
+        let walled: Vec<bool> = matched.iter().zip(bgra.chunks_exact(4)).map(|(&m, p)| !m && alike([p[0], p[1], p[2]], from)).collect();
+        steps_from(&walled)
+    });
     // how much further than `b` the colour `a` lies from the background in a channel, seen in the direction of `b`
     let beyond = |a: [u8; 3], b: [u8; 3], c: usize| (i32::from(a[c]) - i32::from(b[c])) * (i32::from(b[c]) - i32::from(from[c])).signum();
     let slack = i32::from(TOLERANCE);
+
+    // Whether (x, y) is in ClearType text whose channels reach `ink`. There the blue of a pixel and the red of the next one lie side by
+    // side on the screen, a third of a pixel apart, and so are covered almost alike, while each channel changes a lot from one pixel
+    // to the next. Elsewhere the channels of a pixel change together.
+    let cleartype = |x: i32, y: i32, ink: [u8; 3]| {
+        let span = |c: usize| f32::from(ink[c]) - f32::from(from[c]);
+        let tells = |c: &usize| span(*c).abs() > TEXT_NARROW_SPAN;
+        // (B G R in memory, red to blue on the screen)
+        let (Some(left), Some(right)) = ([2, 1, 0].into_iter().find(tells), [0, 1, 2].into_iter().find(tells)) else { return false };
+        let change = |a: u8, of: usize, b: u8, to: usize| {
+            ((f32::from(b) - f32::from(from[to])) / span(to) - (f32::from(a) - f32::from(from[of])) / span(of)).abs()
+        };
+        let (mut border, mut pixels) = (0.0, 0.0);
+        for (x, y) in block(x, y, TEXT_BLOCK.0, TEXT_BLOCK.1).filter(|(x, _)| x + 1 < width) {
+            let (p, next) = (pixel(x, y), pixel(x + 1, y));
+            border += change(p[right], right, next[left], left);
+            pixels += (change(p[left], left, next[left], left) + change(p[right], right, next[right], right)) / 2.0;
+        }
+        pixels >= TEXT_LEAST_CHANGE && border <= TEXT_BORDER_SHARE * pixels
+    };
 
     // the new colour of a pixel on the soft edge of the fill, `None` if it is not one
     let blended = |x: i32, y: i32| -> Option<[u8; 3]> {
         // (what stands nearer to a walled-off patch is the edge of that one, which keeps the old colour)
         let steps = to_filled[index(x, y)];
-        if steps > EDGE_REACH || (steps > SURE_REACH && to_walled[index(x, y)] < steps) {
+        if steps > TEXT_EDGE_REACH || (steps > EDGE_REACH && to_walled.as_ref().is_some_and(|w| w[index(x, y)] < steps)) {
             return None;
         }
         let p = pixel(x, y);
@@ -141,16 +169,22 @@ pub fn recolour(bgra: &[u8], w: u32, h: u32, seed: (i32, i32), within: Option<Re
         if flat(x, y) || around(x, y, 1).any(|(i, j)| pixel(i, j) == p && flat(i, j)) {
             return None;
         }
+        // each channel's value nearby that is furthest from the background
+        let parts: [u8; 3] = std::array::from_fn(|c| {
+            around(x, y, INK_REACH).map(|(x, y)| pixel(x, y)[c]).max_by_key(|v| v.abs_diff(from[c])).unwrap_or(p[c])
+        });
+        // (only text gets the long reach and the wide search for its ink: they would eat into a photo and take an icon's colours apart)
+        let text = cleartype(x, y, parts);
+        if steps > EDGE_REACH && !text {
+            return None;
+        }
         // what the edge is blended with: the colour nearby that is furthest from the background
         let distance = |q: [u8; 3]| (0..3).map(|c| u16::from(q[c].abs_diff(from[c]))).sum::<u16>();
         let furthest = around(x, y, INK_REACH).map(|(x, y)| pixel(x, y)).max_by_key(|&q| distance(q))?;
         // A thin ClearType stem has no pixel of the pure ink, only an orange and a blue one beside each other that each hold a part of
         // it. Then no pixel nearby is as far from the background as the others in every channel, and the ink is the one from the
-        // letters around that is. The nearest such colour, so that red text beside black text stays red, and if possible one no
-        // neighbour goes beyond, because others are only partly covered themselves.
-        let parts: [u8; 3] = std::array::from_fn(|c| {
-            around(x, y, INK_REACH).map(|(x, y)| pixel(x, y)[c]).max_by_key(|v| v.abs_diff(from[c])).unwrap_or(p[c])
-        });
+        // letters around that is. Of several the colour closest to the background, so that red text beside black text stays red, and
+        // if possible one no neighbour goes beyond, because others are only partly covered themselves.
         let whole = |q: [u8; 3]| (0..3).all(|c| beyond(q, parts, c) >= -slack);
         // (or two colours lie side by side, each with a pure ink of its own. Around a stroke that is crisp or smoothed in grey, each
         // pixel is an even mix of its ink and the background in all channels, which it never is around a ClearType stem)
@@ -168,9 +202,11 @@ pub fn recolour(bgra: &[u8], w: u32, h: u32, seed: (i32, i32), within: Option<Re
             furthest
         } else if let Some((x, y)) = around(x, y, 1).filter(|&(x, y)| even(x, y)).max_by_key(|&(x, y)| distance(pixel(x, y))) {
             pixel(x, y)
+        } else if !text {
+            furthest
         } else {
             let partly = |x: i32, y: i32| around(x, y, 1).any(|(i, j)| (0..3).any(|c| beyond(pixel(i, j), pixel(x, y), c) > slack));
-            block(x, y, WIDE_INK_REACH.0, WIDE_INK_REACH.1)
+            block(x, y, TEXT_INK_REACH.0, TEXT_INK_REACH.1)
                 .filter(|&(x, y)| whole(pixel(x, y)))
                 .min_by_key(|&(x, y)| (partly(x, y), distance(pixel(x, y))))
                 .map_or(parts, |(x, y)| pixel(x, y))
@@ -188,7 +224,7 @@ pub fn recolour(bgra: &[u8], w: u32, h: u32, seed: (i32, i32), within: Option<Re
         let coverage = |c: usize| if span(c) == 0.0 { 0.0 } else { ((f32::from(p[c]) - f32::from(from[c])) / span(c)).clamp(0.0, 1.0) };
         let widest = (0..3).max_by(|&a, &b| span(a).abs().total_cmp(&span(b).abs()))?;
         Some(std::array::from_fn(|c| {
-            let a = coverage(if span(c).abs() <= NARROW_SPAN { widest } else { c });
+            let a = coverage(if span(c).abs() <= if text { TEXT_NARROW_SPAN } else { NARROW_SPAN } { widest } else { c });
             (f32::from(p[c]) + (1.0 - a) * (f32::from(to[c]) - f32::from(from[c]))).round().clamp(0.0, 255.0) as u8
         }))
     };
@@ -205,23 +241,41 @@ pub fn recolour(bgra: &[u8], w: u32, h: u32, seed: (i32, i32), within: Option<Re
     if filled.is_empty() {
         return None;
     }
-    let reach = i32::from(EDGE_REACH);
+    let reach = i32::from(TEXT_EDGE_REACH);
     let near = Rect::new(filled.left - reach, filled.top - reach, filled.right + reach, filled.bottom + reach).intersect(&bounds);
 
-    let mut out = Vec::with_capacity(near.width() as usize * near.height() as usize * 4);
-    let mut area = Rect::default();
-    for y in near.top..near.bottom {
-        for x in near.left..near.right {
-            let old = pixel(x, y);
-            let new = if matched[index(x, y)] { Some(to) } else { blended(x, y) };
-            let new = new.filter(|&n| n != old);
-            if new.is_some() {
-                area = area.union(&Rect::new(x, y, x + 1, y + 1));
+    // The rows are shared out over a few threads and waited for: a 4K snip full of text takes one thread about two seconds, and the
+    // keys hook gives up on an interface thread that is busy for that long. (many small chunks, as text is not spread evenly)
+    let row = near.width() as usize * 4;
+    let mut out = vec![0; row * near.height() as usize];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let rows = (near.height() as usize).div_ceil(threads * 8);
+    let chunks = std::sync::Mutex::new(out.chunks_mut(row * rows).zip((near.top..near.bottom).step_by(rows)));
+    let work = || {
+        let mut area = Rect::default();
+        loop {
+            // (in a statement of its own, so that the lock is not held while the chunk is worked on)
+            let chunk = chunks.lock().ok().and_then(|mut c| c.next());
+            let Some((chunk, top)) = chunk else { return area };
+            for (line, y) in chunk.chunks_exact_mut(row).zip(top..) {
+                for (pixel_out, x) in line.chunks_exact_mut(4).zip(near.left..) {
+                    let old = pixel(x, y);
+                    let new = if matched[index(x, y)] { Some(to) } else { blended(x, y) };
+                    let new = new.filter(|&n| n != old);
+                    if new.is_some() {
+                        area = area.union(&Rect::new(x, y, x + 1, y + 1));
+                    }
+                    let [b, g, r] = new.unwrap_or(old);
+                    pixel_out.copy_from_slice(&[b, g, r, if new.is_some() { 255 } else { 0 }]);
+                }
             }
-            let [b, g, r] = new.unwrap_or(old);
-            out.extend_from_slice(&[b, g, r, if new.is_some() { 255 } else { 0 }]);
         }
-    }
+    };
+    let area = std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
+        // (a panic in a thread goes on here, as it would without threads)
+        others.into_iter().fold(work(), |area, t| area.union(&t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))))
+    });
     if area.is_empty() {
         return None;
     }
@@ -522,5 +576,54 @@ mod tests {
             // (the blue ink is 29 from the page in blue, so a rounded level there is some six on the new colour)
             assert!((0..3).all(|c| got[c].abs_diff(want[i + 2 - c]) <= 6), "({x}, {y}): {got:?}");
         }
+    }
+
+    /// How many of the pixels for which `inside` is true became another colour by more than 20 in a channel, and how many there are.
+    fn damaged(old: &[u8], r: &Recoloured, w: i32, h: i32, inside: impl Fn(i32, i32) -> bool) -> (usize, usize) {
+        let all: Vec<_> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| inside(x, y)).collect();
+        let changed = all.iter().filter(|&&(x, y)| {
+            let i = ((y * w + x) * 4) as usize;
+            at(r, x, y).is_some_and(|c| (0..3).any(|k| c[k].abs_diff(old[i + 2 - k]) > 20))
+        });
+        (changed.count(), all.len())
+    }
+
+    #[test]
+    fn a_photo_beside_the_fill_keeps_all_but_its_rim() {
+        // noise round a base colour, mostly in brightness: grass, and a light sky
+        for (base, rough) in [([90, 120, 60], 60), ([205, 215, 235], 12)] {
+            let mut seed = 1u32;
+            let mut noise = |by: i32| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (seed >> 16) as i32 % (2 * by + 1) - by
+            };
+            let photo = Rect::new(10, 10, 70, 50);
+            let mut old = picture(80, 60, &[]);
+            for (x, y) in (photo.top..photo.bottom).flat_map(|y| (photo.left..photo.right).map(move |x| (x, y))) {
+                let light = noise(rough);
+                for c in 0..3 {
+                    old[((y * 80 + x) * 4) as usize + 2 - c] = (base[c] + light + noise(rough / 4)).clamp(0, 255) as u8;
+                }
+            }
+            let r = recolour(&old, 80, 60, (0, 0), None, Color(30, 41, 59)).unwrap();
+            let (bad, all) = damaged(&old, &r, 80, 60, |x, y| (12..68).contains(&x) && (12..48).contains(&y));
+            assert!(bad * 50 <= all, "{base:?}: {bad} of {all} pixels changed more than two deep");
+        }
+    }
+
+    #[test]
+    fn a_small_icon_of_many_colours_keeps_them() {
+        // a quarter of a rainbow, 15 px wide, its bands one and a half
+        let bands = [[230, 60, 50], [250, 150, 40], [250, 215, 70], [60, 180, 90], [60, 120, 230], [140, 80, 200]];
+        let band = |x: i32, y: i32| {
+            let r = (f64::from((x - 18).pow(2) + (y - 18).pow(2))).sqrt();
+            (x <= 18 && y <= 18 && r > 6.0 && r <= 15.0).then(|| bands[((15.0 - r) / 1.5) as usize])
+        };
+        let all = (0..24).flat_map(|y| (0..24).map(move |x| (x, y)));
+        let marks: Vec<_> = all.filter_map(|(x, y)| band(x, y).map(|c| (Rect::new(x, y, x + 1, y + 1), c))).collect();
+        let old = picture(24, 24, &marks);
+        let r = recolour(&old, 24, 24, (0, 0), None, Color(30, 41, 59)).unwrap();
+        let (bad, all) = damaged(&old, &r, 24, 24, |x, y| band(x, y).is_some());
+        assert_eq!(bad, 0, "of {all} pixels");
     }
 }
