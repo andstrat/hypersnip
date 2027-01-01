@@ -29,30 +29,32 @@ fn stroke(width: f32, cap: LineCap, join: LineJoin) -> Stroke {
 /// frame is not consistent (nothing is touched).
 pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_steps: bool) -> bool {
     let links = if connect_steps { model::step_links(items) } else { Vec::new() };
-    render_with(frame, origin, items, &links)
+    let order = model::paint_order(items);
+    let links = model::place_links(&links, &order);
+    let order: Vec<Item> = order.into_iter().cloned().collect();
+    render_ordered(frame, origin, &order, &links)
 }
 
-/// [`render`] with the arrows between the numbered markers given: when `items` are only a part of the document, the markers among them
-/// do not tell which follow each other. (An arrow is drawn when both its markers are there.)
-pub fn render_with(frame: &mut Frame, origin: (i32, i32), items: &[Item], links: &[Link]) -> bool {
+/// [`render`] for items that are already in the order of [`model::paint_order`], drawn exactly as they stand, and the arrows between
+/// the numbered markers, each before the item at its index. A PART of a document must be drawn with this: ordered again without the
+/// rest, a drawing could come out from under its censor (it may lie there only because of a glass that is not in the part).
+pub fn render_ordered(frame: &mut Frame, origin: (i32, i32), order: &[Item], links: &[(usize, Link)]) -> bool {
     if !frame.is_consistent() {
         return false;
     }
-    if items.is_empty() {
+    if order.is_empty() {
         return true;
     }
     let (w, h) = (frame.width, frame.height);
     let local = |p: PtF| (p.0 - origin.0 as f32, p.1 - origin.1 as f32);
     let local_rect = |r: &FRect| FRect { l: r.l - origin.0 as f32, t: r.t - origin.1 as f32, r: r.r - origin.0 as f32, b: r.b - origin.1 as f32 };
 
-    // the picture as a pixmap, then everything in the order of [`model::paint_order`]
+    // the picture as a pixmap, then everything in its order
     let Some(mut pm) = Pixmap::new(w, h) else { return false };
     for (d, s) in pm.data_mut().chunks_exact_mut(4).zip(frame.bgra.chunks_exact(4)) {
         d.copy_from_slice(&[s[2], s[1], s[0], 255]);
     }
-    let order = model::paint_order(items);
-    let dim_at = model::dim_at(&order);
-    let links = model::place_links(links, &order);
+    let dim_at = model::dim_at(&order.iter().collect::<Vec<_>>());
     let whole = FRect { l: 0.0, t: 0.0, r: w as f32, b: h as f32 };
     // (one more turn than there are items: the dim or the connectors may go after the last)
     for ix in 0..=order.len() {
@@ -80,7 +82,7 @@ pub fn render_with(frame: &mut Frame, origin: (i32, i32), items: &[Item], links:
             }
         }
         if dim_at == Some(ix) {
-            let holes: Vec<FRect> = items.iter().filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(local_rect(r)) } else { None }).collect();
+            let holes: Vec<FRect> = order.iter().filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(local_rect(r)) } else { None }).collect();
             let p = paint(Color(0, 0, 0), SPOTLIGHT_DIM, false);
             for piece in model::subtract_rects(whole, &holes) {
                 if let Some(r) = tiny_skia::Rect::from_ltrb(piece.l, piece.t, piece.r, piece.b) {
@@ -88,7 +90,7 @@ pub fn render_with(frame: &mut Frame, origin: (i32, i32), items: &[Item], links:
                 }
             }
         }
-        let Some(it) = order.get(ix).copied() else { break };
+        let Some(it) = order.get(ix) else { break };
         match &it.kind {
             Kind::Spotlight(_) => {}
             Kind::Censor { r, mode } => {
@@ -635,8 +637,14 @@ mod tests {
 
     #[test]
     fn the_order_a_background_fill_makes_changes_no_pixel() {
-        // the same drawings with and without a fill that fills nothing, in many random snips: whatever the fill moved over or left
-        // under covers and censors, now and for what is drawn later, the picture must stay the same
+        // the same drawings with and without a fill that paints the picture it was made from, in many random snips: whatever the fill
+        // moved over or left under covers and censors, now and for what is drawn later, the picture must stay the same
+        fn fill_as_it_is(d: &mut Doc) {
+            let under: Vec<Item> = model::split_for_fill(&d.items, &d.links()).0.into_iter().cloned().collect();
+            let mut f = flat(130, 130, [230, 220, 210]);
+            assert!(render_ordered(&mut f, (0, 0), &under, &d.links_in(&under)));
+            d.recolour((0.0, 0.0), model::Bitmap::new(130, 130, f.bgra));
+        }
         let mut seed = 7u32;
         let mut pick = |n: u32| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -668,10 +676,15 @@ mod tests {
                     12 => Kind::Erase(vec![a, (a.0 + 15.0, a.1 + 9.0)]),
                     13 => Kind::Lens { at: a },
                     _ => {
-                        filled.recolour((0.0, 0.0), model::Bitmap::new(1, 1, vec![0; 4]));
+                        fill_as_it_is(&mut filled);
                         continue;
                     }
                 };
+                // (a partly covered glass is filled as it looks then: it does not show what is hidden later, as a live one does)
+                let filled_glass = filled.items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. })).is_some_and(|at| filled.items[..at].iter().any(|i| matches!(i.kind, Kind::Lens { .. })));
+                if filled_glass && kind.hides() {
+                    continue;
+                }
                 let width = match kind {
                     Kind::Lens { .. } | Kind::Text { .. } => 16.0,
                     Kind::Number { .. } | Kind::Erase(_) | Kind::Censor { .. } => 8.0,
@@ -684,12 +697,12 @@ mod tests {
                     d.add(it);
                 }
             }
-            filled.recolour((0.0, 0.0), model::Bitmap::new(1, 1, vec![0; 4]));
+            fill_as_it_is(&mut filled);
             let (mut f, mut g) = (flat(130, 130, [230, 220, 210]), flat(130, 130, [230, 220, 210]));
             render(&mut f, (0, 0), &plain.items, connect);
             render(&mut g, (0, 0), &filled.items, connect);
             let bad = (0..130 * 130).find(|i| at(&f, i % 130, i / 130) != at(&g, i % 130, i / 130));
-            assert_eq!(bad.map(|i| (i % 130, i / 130)), None, "round {round}, connectors {connect}: {:?}", filled.items);
+            assert_eq!(bad.map(|i| (i % 130, i / 130)), None, "round {round}, connectors {connect}: {:#?}", filled.items.iter().map(|i| format!("{i:?}").chars().take(200).collect::<String>()).collect::<Vec<_>>());
         }
     }
 }

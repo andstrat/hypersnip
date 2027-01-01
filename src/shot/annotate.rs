@@ -37,8 +37,8 @@ struct PatchKey {
     color: Color,
     at: FRect,
     sel: Rect,
-    /// The arrows between the numbered markers below it.
-    links: Vec<Link>,
+    /// The arrows between the numbered markers below it, with their places there.
+    links: Vec<(usize, Link)>,
 }
 
 /// Where the picture is drawn: the point of the virtual screen at the window's top-left, and how many of its pixels a logical pixel of
@@ -79,7 +79,7 @@ struct Patch {
 }
 
 /// A kept picture of the snip: the items and arrows on it, the snip's rectangle and the pixels.
-type Under = (Vec<Item>, Rect, Vec<Link>, Arc<Frame>);
+type Under = (Vec<Item>, Rect, Vec<(usize, Link)>, Arc<Frame>);
 
 /// The session of annotating one snip.
 pub struct Annot {
@@ -188,7 +188,7 @@ impl Annot {
     }
 
     /// The snip with `below` and the arrows `links` drawn on it.
-    fn under(&mut self, sources: &[Source], below: &[Item], links: &[Link]) -> Option<Arc<Frame>> {
+    fn under(&mut self, sources: &[Source], below: &[Item], links: &[(usize, Link)]) -> Option<Arc<Frame>> {
         let sel = self.doc.sel;
         if let Some((items, at, linked, f)) = &self.under
             && *at == sel
@@ -199,7 +199,7 @@ impl Annot {
         }
         let parts: Vec<_> = sources.iter().map(Source::part).collect();
         let mut f = crop_parts(&parts, sel)?;
-        if !raster::render_with(&mut f, (sel.left, sel.top), below, links) {
+        if !raster::render_ordered(&mut f, (sel.left, sel.top), below, links) {
             return None;
         }
         let f = Arc::new(f);
@@ -225,8 +225,7 @@ impl Annot {
             };
             // (the dim of the spotlights is painted over everything by the overlay, so it is not in the picture)
             let below: Vec<Item> = order[..ix].iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).cloned().collect();
-            let has = |id: u32| below.iter().any(|i| i.id == id);
-            let links: Vec<Link> = links.iter().filter(|l| has(l.from) && has(l.to)).copied().collect();
+            let links = model::place_links_in(&links, &order.iter().collect::<Vec<_>>(), &below);
             let later: Vec<Item> = match it.kind {
                 // (only what reaches the glass: each of these means drawing the whole snip again)
                 Kind::Lens { .. } => {
@@ -255,13 +254,13 @@ impl Annot {
         // A censor with a glass below needs the whole snip too; else its own rectangle of the screen is enough.
         let glass = matches!(item.kind, Kind::Lens { .. });
         let whole = glass || key.below.iter().any(|i| matches!(i.kind, Kind::Lens { .. }));
-        let mut items = if whole { Vec::new() } else { key.below.clone() };
+        let (mut items, links) = if whole { (Vec::new(), &[][..]) } else { (key.below.clone(), &key.links[..]) };
         items.push(item.clone());
         let f = if !key.later.is_empty() {
             // (censors average over their whole rectangles: drawn on the whole snip, then the glass's piece cut from it)
             items.extend(key.later.iter().cloned());
             let mut all = (*self.under(sources, &key.below, &key.links)?).clone();
-            if !raster::render_with(&mut all, (self.doc.sel.left, self.doc.sel.top), &items, &key.links) {
+            if !raster::render_ordered(&mut all, (self.doc.sel.left, self.doc.sel.top), &items, &[]) {
                 return None;
             }
             let part = Part { rect: self.doc.sel, width: all.width, height: all.height, bgra: &all.bgra, light: None };
@@ -274,7 +273,7 @@ impl Annot {
             } else {
                 crop_parts(&parts, key.rect)?
             };
-            if !raster::render_with(&mut f, (key.rect.left, key.rect.top), &items, &key.links) {
+            if !raster::render_ordered(&mut f, (key.rect.left, key.rect.top), &items, links) {
                 return None;
             }
             f
@@ -360,7 +359,7 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
         };
     }
     for ix in 0..=order.len() {
-        run.extend(links.iter().filter(|(at, _)| *at == ix).map(|(_, l)| Op::Connector(**l)));
+        run.extend(links.iter().filter(|(at, _)| *at == ix).map(|(_, l)| Op::Connector(*l)));
         if dim_at == Some(ix) {
             // (over the text made before it too)
             flush!();

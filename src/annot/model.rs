@@ -302,7 +302,7 @@ pub fn split_for_fill<'a>(items: &'a [Item], links: &[Link]) -> (Vec<&'a Item>, 
 /// Where in [`paint_order`] each arrow between numbered markers goes (before the item at the index): under the markers, but over what
 /// changed the picture before the later of its two markers was made, so that only what covers the picture after that covers the arrow
 /// too. An arrow with a marker that is not in `order` is left out.
-pub fn place_links<'l>(links: &'l [Link], order: &[&Item]) -> Vec<(usize, &'l Link)> {
+pub fn place_links(links: &[Link], order: &[&Item]) -> Vec<(usize, Link)> {
     let Some(first) = order.iter().filter(|i| matches!(i.kind, Kind::Number { .. })).map(|i| i.id).min() else { return Vec::new() };
     let place = |id: u32| order.iter().position(|i| i.id == id);
     let at = |l: &Link| {
@@ -312,7 +312,15 @@ pub fn place_links<'l>(links: &'l [Link], order: &[&Item]) -> Vec<(usize, &'l Li
         let over = |i: &&Item| i.kind.is_picture() || i.id < first || cover.is_some_and(|c| i.id <= c);
         Some(order[..later].iter().rposition(over).map_or(0, |i| i + 1))
     };
-    links.iter().filter_map(|l| Some((at(l)?, l))).collect()
+    links.iter().filter_map(|l| Some((at(l)?, *l))).collect()
+}
+
+/// [`place_links`] for `part`, a part of `order` in the same order. The places come from the whole: a part alone does not tell what
+/// was covered when. An arrow with a marker that is not in the part is left out.
+pub fn place_links_in(links: &[Link], order: &[&Item], part: &[Item]) -> Vec<(usize, Link)> {
+    let has = |id: u32| part.iter().any(|i| i.id == id);
+    let placed = place_links(links, order).into_iter().filter(|(_, l)| has(l.from) && has(l.to));
+    placed.map(|(at, l)| (order[..at].iter().filter(|i| has(i.id)).count(), l)).collect()
 }
 
 /// A part of what an item paints, to tell whether two items touch: a stroke with round ends (its half width last), or a box.
@@ -1092,6 +1100,11 @@ impl Doc {
         if self.connect_steps { step_links(&self.items) } else { Vec::new() }
     }
 
+    /// The same with their places in `part`, some of the items in [`paint_order`].
+    pub fn links_in(&self, part: &[Item]) -> Vec<(usize, Link)> {
+        place_links_in(&self.links(), &paint_order(&self.items), part)
+    }
+
     /// The handle of the snip's own rectangle near `p`, if any (the nearest of the eight, within reach).
     pub fn sel_handle_at(&self, p: PtF) -> Option<Handle> {
         let reach = 7.0 * self.unit;
@@ -1139,6 +1152,12 @@ impl Doc {
         // (a hole or an eraser stroke is not picked up, and neither is what lies under it)
         let (ix, it) = self.items.iter().enumerate().rev().find(|(_, i)| i.hit(p, tol))?;
         // (nor what a background fill has covered, see `filled_over`)
+        // (a fill puts a spotlight after the censors made inside it: they are still the ones picked up)
+        if matches!(it.kind, Kind::Spotlight(_))
+            && let Some(censor) = self.items.iter().rev().find(|i| matches!(i.kind, Kind::Censor { .. }) && i.id > it.id && i.hit(p, tol))
+        {
+            return Some(censor.id);
+        }
         (!self.filled_over(ix) && !matches!(it.kind, Kind::Fill(_) | Kind::Erase(_))).then_some(it.id)
     }
 
@@ -1625,6 +1644,19 @@ mod tests {
                 let ix = d.items.iter().position(|i| i.id == id).unwrap();
                 assert_eq!(d.filled_over(ix), held, "{kind:?} and {at:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_censor_made_inside_a_spotlight_is_picked_up_after_a_fill_too() {
+        let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+        let spot = d.new_item(Kind::Spotlight(FRect { l: 10.0, t: 10.0, r: 90.0, b: 90.0 }));
+        let spot = d.add(spot);
+        let censor = d.new_item(Kind::Censor { r: FRect { l: 30.0, t: 30.0, r: 50.0, b: 50.0 }, mode: CensorMode::Solid });
+        let censor = d.add(censor);
+        for _ in 0..2 {
+            assert_eq!((d.top_hit((40.0, 40.0)), d.top_hit((80.0, 80.0))), (Some(censor), Some(spot)));
+            d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
         }
     }
 

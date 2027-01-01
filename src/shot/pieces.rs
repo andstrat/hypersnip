@@ -23,15 +23,15 @@ use crate::snip::keys::beat_during;
 impl Annot {
     /// The picture inside `rect` as it stands.
     fn composite(&self, sources: &[Source], rect: Rect) -> Option<Frame> {
-        self.composite_of(sources, rect, &self.doc.items)
+        self.composite_of(sources, rect, model::paint_order(&self.doc.items))
     }
 
-    /// The picture inside `rect` with these items on it.
-    fn composite_of<'a>(&self, sources: &[Source], rect: Rect, items: impl IntoIterator<Item = &'a Item>) -> Option<Frame> {
+    /// The picture inside `rect` with these items of the document on it, given in the order they are painted in.
+    fn composite_of(&self, sources: &[Source], rect: Rect, items: Vec<&Item>) -> Option<Frame> {
         let parts: Vec<_> = sources.iter().map(Source::part).collect();
         let mut f = crop_parts(&parts, rect)?;
         let items: Vec<Item> = items.into_iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).cloned().collect();
-        raster::render_with(&mut f, (rect.left, rect.top), &items, &self.doc.links()).then_some(f)
+        raster::render_ordered(&mut f, (rect.left, rect.top), &items, &self.doc.links_in(&items)).then_some(f)
     }
 
     /// The pixels of the area `r` and the colour around it. The whole snip is put together and the piece cut from that: a censor
@@ -690,13 +690,35 @@ mod tests {
             let (src, mut a) = (sources(), annot());
             let line = put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
             put(&mut a, cover, Color(255, 255, 255), 8.0);
-            put(&mut a, Kind::Censor { r: FRect { l: 10.0, t: 40.0, r: 60.0, b: 60.0 }, mode: CensorMode::Solid }, Color(255, 0, 255), 1.0);
+            let censor = put(&mut a, Kind::Censor { r: FRect { l: 10.0, t: 40.0, r: 60.0, b: 60.0 }, mode: CensorMode::Solid }, Color(255, 0, 255), 1.0);
             all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], "before");
             fill_page(&mut a, &src);
+            a.refresh_patches(&src);
+            assert!(a.patch_bytes(censor).unwrap().as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 255, 255]), "and on the screen");
             all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], "after");
             assert_eq!(a.doc.top_hit((30.0, 50.0)).filter(|id| *id == line), None);
             fill_page_again(&mut a, &src);
             all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], "after two");
+        }
+    }
+
+    #[test]
+    fn a_fill_that_runs_through_a_censor_of_the_pages_colour_shows_nothing_of_what_it_hides() {
+        for cover in [Kind::Lens { at: (80.0, 85.0) }, Kind::Erase(vec![(80.0, 85.0)])] {
+            let (src, mut a) = (sources(), annot());
+            put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
+            put(&mut a, cover, Color(255, 255, 255), 8.0);
+            put(&mut a, Kind::Censor { r: FRect { l: 10.0, t: 40.0, r: 60.0, b: 60.0 }, mode: CensorMode::Solid }, Color(200, 200, 200), 1.0);
+            let hidden = a.doc.items.clone();
+            // (a click on the page, one on the censor over the line, and boxes that start there)
+            let in_box = FRect { l: 12.0, t: 42.0, r: 58.0, b: 58.0 };
+            for (from, within) in [((2.5, 2.5), None), ((30.5, 50.5), None), ((30.5, 50.5), Some(in_box))] {
+                a.doc.items = hidden.clone();
+                a.doc.color = Color(0, 255, 0);
+                assert!(a.fill(&src, from, within));
+                let r = if within.is_some() { (12, 42, 58, 58) } else { (10, 40, 60, 60) };
+                all(&export(&a, &src), r, GREEN, &format!("the line is hidden, {from:?} {within:?}"));
+            }
         }
     }
 
