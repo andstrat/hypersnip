@@ -27,6 +27,8 @@ enum Drag {
     MoveSel { from: PtF, orig: Rect, pushed: bool },
     /// The picker waits for the release.
     Pick,
+    /// The fill tool: a click or a box, known when the pointer has moved or not.
+    Fill { start: PtF },
 }
 
 /// What a release came to.
@@ -37,6 +39,9 @@ pub enum Done {
     Changed,
     /// The colour at this point is wanted (the pixels are the overlay's).
     Pick(PtF),
+    /// A background is to be filled (the pixels are the overlay's), starting at `from`. `within`: the dragged box, in whole
+    /// pixels; `None`: it was a click.
+    Fill { from: PtF, within: Option<FRect> },
 }
 
 #[derive(Clone, Debug)]
@@ -149,8 +154,7 @@ impl Gesture {
                 }
             }
             Tool::Picker => self.drag = Drag::Pick,
-            // (clicking and dragging a fill come next)
-            Tool::Fill => self.drag = Drag::Idle,
+            Tool::Fill => self.drag = Drag::Fill { start: p },
             Tool::Crop => {
                 d.crop_draft = Some(FRect::from_pts(p, p));
                 self.drag = Drag::Crop { start: p };
@@ -227,6 +231,13 @@ impl Gesture {
                 let p = clamp_into(p, &d.sel);
                 d.crop_draft = Some(FRect::from_pts(start, if shift { clamp_into(constrain_square(start, p), &d.sel) } else { p }));
             }
+            Drag::Fill { start } => {
+                let p = clamp_into(p, &d.sel);
+                d.fill_draft = (dist(start, p) >= CLICK_PX * unit).then(|| {
+                    let end = if shift { clamp_into(constrain_square(start, p), &d.sel) } else { p };
+                    FRect::from_pts((start.0.round(), start.1.round()), (end.0.round(), end.1.round()))
+                });
+            }
             Drag::MoveItem { id, from, orig, pushed, .. } => {
                 let delta = (p.0 - from.0, p.1 - from.1);
                 if !pushed && dist(p, from) < CLICK_PX * unit {
@@ -279,6 +290,7 @@ impl Gesture {
         match drag {
             Drag::Idle => Done::Nothing,
             Drag::Pick => Done::Pick(p),
+            Drag::Fill { start } => Done::Fill { from: start, within: d.fill_draft.take() },
             Drag::Area { .. } | Drag::Lift { .. } => Done::Nothing,
             Drag::Draw { .. } => {
                 let Some(item) = d.draft.take() else { return Done::Nothing };
@@ -326,6 +338,7 @@ impl Gesture {
     pub fn abort(&mut self, d: &mut Doc) {
         d.draft = None;
         d.crop_draft = None;
+        d.fill_draft = None;
         self.drag = Drag::Idle;
     }
 }
@@ -551,6 +564,28 @@ mod tests {
         g.press(&mut d, (222., 233.), false);
         assert_eq!(g.released(&mut d, (224., 235.), false), Done::Pick((224., 235.)));
         assert!(d.items.is_empty() && !d.can_undo());
+    }
+
+    #[test]
+    fn the_fill_tool_tells_a_click_from_a_box() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        d.tool = Tool::Fill;
+        g.press(&mut d, (120.0, 120.0), false);
+        assert_eq!(g.released(&mut d, (120.0, 120.0), false), Done::Fill { from: (120.0, 120.0), within: None });
+        g.press(&mut d, (120.0, 120.0), false);
+        g.moved(&mut d, (150.0, 130.0), false);
+        assert!(d.fill_draft.is_some());
+        let Done::Fill { from, within: Some(r) } = g.released(&mut d, (150.0, 130.0), true) else { panic!() };
+        assert_eq!((from, r.width(), r.height()), ((120.0, 120.0), 30.0, 30.0), "Shift squares it");
+        assert!(d.fill_draft.is_none());
+        g.press(&mut d, (120.0, 120.0), false);
+        g.moved(&mut d, (150.0, 150.0), false);
+        g.abort(&mut d);
+        assert!(d.fill_draft.is_none() && !g.active());
+        // a straight drag is an empty box, never a click (which would fill the whole connected area)
+        g.press(&mut d, (120.0, 120.0), false);
+        let Done::Fill { within: Some(r), .. } = g.released(&mut d, (200.0, 120.0), false) else { panic!() };
+        assert_eq!(r.height(), 0.0);
     }
 
     #[test]

@@ -885,7 +885,11 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
             }
             Ptr::Up => {
                 a.lift(&s.sources, p);
-                a.gesture.released(&mut a.doc, p, shift)
+                match a.gesture.released(&mut a.doc, p, shift) {
+                    Done::Fill { from, within } if a.fill(&s.sources, from, within) => Done::Changed,
+                    Done::Fill { .. } => Done::Nothing,
+                    done => done,
+                }
             }
         };
         cx.notify();

@@ -1,9 +1,6 @@
 //! Recolouring a background in a snip's pixels: which pixels match the one clicked, and how the soft edges of whatever stands on
 //! that background follow it to the new colour. Pure.
 
-// (nothing calls this until the Fill tool is wired up; remove this line then)
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::annot::model::Color;
 use crate::rect::Rect;
 

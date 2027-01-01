@@ -25,7 +25,9 @@
 //! * Modifier keys, Alt and Windows-key chords (Alt+Tab, Win+D), Ctrl chords other than those, function keys and media keys always
 //!   pass. AltGr counts as typing (it makes `@` and `\` on many layouts), not as Ctrl.
 //! * A key that was already down when the session began is not ours (it passes, with its repeats) until seen up once, the same rule as
-//!   the three keys above; and only a key whose press was taken has its release taken.
+//!   the three keys above; and only a key whose press was taken has its release taken. A key the choosing grab still holds (F,
+//!   which also chose the whole screen) is down although the system does not say so: its repeats and release stay taken and do
+//!   nothing, as the program underneath never saw the press.
 //! * The characters are made on the hook's own thread, from the keys' state at that moment, and nothing is recorded: the queue holds
 //!   the keys of the session (at most 128 unread) and is emptied by the session's own timer.
 //!
@@ -112,6 +114,11 @@ impl KeyState {
     /// `down_now`: whether the key is down at the moment the grab begins.
     pub fn new(down_now: bool) -> KeyState {
         KeyState { seen_up: !down_now, down_taken: false }
+    }
+
+    /// Whether a press is down that was taken here: the system then does not report the key as down.
+    pub fn held_by_grab(&self) -> bool {
+        self.down_taken
     }
 
     /// One event. `plain`: no Ctrl, Alt or Windows key is down (the key with one of them is the system's: Ctrl+Esc, Alt+Tab).
@@ -305,6 +312,12 @@ impl AnnotKeys {
         k
     }
 
+    /// A key that is still down with its press taken before the session began: its repeats and release are taken and make no event.
+    pub fn hold(&mut self, vk: u32) {
+        set_bit(&mut self.pre, vk, true);
+        set_bit(&mut self.taken, vk, true);
+    }
+
     /// One key event. Returns whether it is taken. `text` makes the characters of a press and is asked only while typing.
     pub fn on_key(&mut self, typing: bool, vk: u32, down: bool, m: Mods, text: impl FnOnce() -> String) -> bool {
         if !annot_candidate(vk) {
@@ -317,7 +330,11 @@ impl AnnotKeys {
             set_bit(&mut self.taken, vk, false);
             return ours;
         }
-        if bit(&self.pre, vk) || !annot_wants(vk, m) {
+        if bit(&self.pre, vk) {
+            // (taken only when we took its press, see `hold`)
+            return bit(&self.taken, vk);
+        }
+        if !annot_wants(vk, m) {
             return false;
         }
         set_bit(&mut self.taken, vk, true);
@@ -506,7 +523,14 @@ impl KeyGrab {
     /// The session begins to annotate: the keys listed at the top of this file are taken from now on, until [`end_annotate`] or the
     /// grab's end.
     pub fn begin_annotate(&self) {
-        *ANNOT.lock().unwrap_or_else(|p| p.into_inner()) = Some(AnnotKeys::new(key_down_now));
+        let mut keys = AnnotKeys::new(key_down_now);
+        let states = *STATE.lock().unwrap_or_else(|p| p.into_inner());
+        for (key, state) in Key::ALL.into_iter().zip(states.iter().flatten()) {
+            if state.held_by_grab() {
+                keys.hold(key.vk());
+            }
+        }
+        *ANNOT.lock().unwrap_or_else(|p| p.into_inner()) = Some(keys);
         PRESSED.store(0, Ordering::Release);
         take_steps();
         beat();
@@ -716,6 +740,24 @@ mod tests {
         assert!(!k.on_key(false, 0x53, false, plain(), String::new), "and so does its release");
         assert!(k.on_key(false, 0x53, true, plain(), String::new), "the next press is ours");
         assert_eq!(k.events.len(), 1);
+    }
+
+    #[test]
+    fn a_key_the_choosing_grab_still_holds_when_the_session_begins_is_taken_but_does_nothing() {
+        let mut s = KeyState::new(false);
+        assert!(!s.held_by_grab());
+        s.on_key(true, true);
+        assert!(s.held_by_grab(), "F went down while choosing: the system does not report it down");
+        s.on_key(false, true);
+        assert!(!s.held_by_grab());
+
+        let mut k = AnnotKeys::new(|_| false);
+        k.hold(0x46);
+        assert!(k.on_key(false, 0x46, true, plain(), String::new), "its repeat must not reach the program underneath");
+        assert!(k.on_key(false, 0x46, false, plain(), String::new), "nor its release, whose press that program never saw");
+        assert!(k.events.is_empty(), "and it picks no tool");
+        assert!(k.on_key(false, 0x46, true, plain(), String::new));
+        assert_eq!(k.events.len(), 1, "the next press is a key like any other");
     }
 
     #[test]

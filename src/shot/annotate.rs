@@ -303,6 +303,8 @@ struct Paintable {
     sel: Rect,
     crop: Option<FRect>,
     area: Option<FRect>,
+    /// The box the fill tool is dragging.
+    fill: Option<FRect>,
     selected: Option<Item>,
     accent: Hsla,
     /// The selection frame's margin, picture pixels.
@@ -317,7 +319,7 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
     let s = v.scale;
     let sel_l = clip;
     let (sx, sy, sw, sh) = (f32::from(sel_l.origin.x), f32::from(sel_l.origin.y), f32::from(sel_l.size.width), f32::from(sel_l.size.height));
-    let top = Paintable { v, clip, sel: doc.sel, crop: doc.crop_draft, area: doc.area, selected: doc.selected.and_then(|id| doc.item(id)).cloned(), accent, margin: 3.0 * doc.reach_unit() };
+    let top = Paintable { v, clip, sel: doc.sel, crop: doc.crop_draft, area: doc.area, fill: doc.fill_draft, selected: doc.selected.and_then(|id| doc.item(id)).cloned(), accent, margin: 3.0 * doc.reach_unit() };
     // the clipped space: children are placed in WINDOW coordinates, the clip moves them back
     let mut inner = div().absolute().left(px(-sx)).top(px(-sy)).w(px(win_w)).h(px(win_h));
     let canvas_of = |f: Box<dyn FnOnce(&mut Window)>| canvas(|_, _, _| (), move |_, _, window, _| f(window)).absolute().left_0().top_0().w(px(win_w)).h(px(win_h));
@@ -521,6 +523,9 @@ fn paint_top(f: &Paintable, window: &mut Window) {
                 window.paint_quad(fill(lrect(&v, piece), hsla(0., 0., 0., 0.55)));
             }
             window.paint_quad(outline(lrect(&v, c), f.accent, BorderStyle::Dashed));
+        }
+        if let Some(r) = f.fill {
+            window.paint_quad(outline(lrect(&v, r), f.accent, BorderStyle::Dashed));
         }
         if let Some(r) = f.area {
             window.paint_quad(outline(lrect(&v, r), f.accent, BorderStyle::Dashed));

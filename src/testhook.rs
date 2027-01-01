@@ -4,7 +4,7 @@
 //!
 //! `point=X,Y` (the pointer moves there, virtual-screen pixels), `tab`, `full`, `take=L,T,R,B` (the region is taken as it is: no
 //! annotating), `select=L,T,R,B` (the region is chosen and the annotation phase begins, as a drag does), `cancel`, `wait` (nothing), `gif` (the GIF switch: a `select` then records).
-//! Once annotating: `tool=arrow|line|rect|ellipse|text|pencil|marker|number|censor|lens|eraser|spotlight|crop|picker|select|area`, `drag=X1,Y1,X2,Y2`
+//! Once annotating: `tool=arrow|line|rect|ellipse|text|pencil|marker|number|censor|lens|eraser|spotlight|crop|picker|select|area|fill`, `drag=X1,Y1,X2,Y2`
 //! (a press, a move and a release; a fifth number 1 holds Shift), `click=X,Y`, `type=TEXT` (typed into the text being edited),
 //! `colour=R,G,B`, `size=0|1|2`, `censor=pixelate|blur|solid`, and the keys by name: `undo`, `redo`, `delete`, `esc`, `enter`
 //! (the default action), `finish` (ends the typing), `backspace`, `newline`, `copy`, `save`, `copy_piece`, `cut`, `paste`, `nudge=DX,DY`, `zoom=X,Y,N` (the wheel). Pixel coordinates are the virtual screen's.
@@ -65,6 +65,7 @@ fn tool_named(n: &str) -> Option<Tool> {
         "spotlight" => Tool::Spotlight,
         "crop" => Tool::Crop,
         "picker" => Tool::Picker,
+        "fill" => Tool::Fill,
         _ => return None,
     })
 }

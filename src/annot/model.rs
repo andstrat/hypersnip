@@ -237,8 +237,6 @@ pub fn paint_order<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Ite
 
 /// The picture as it is, without the drawings on top of it: [`paint_order`] up to the last item that is part of the picture. (The
 /// drawings before that one stay: what covers them has to cover them here too.)
-// (nothing calls this until the Fill tool is wired up; remove this line then)
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn picture_layer<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
     let mut order = paint_order(items);
     order.truncate(order.iter().rposition(|i| i.kind.is_picture()).map_or(0, |i| i + 1));
@@ -728,6 +726,8 @@ pub struct Doc {
     pub draft: Option<Item>,
     /// The rectangle the crop tool is dragging (the snip's rectangle becomes it when the button comes up).
     pub crop_draft: Option<FRect>,
+    /// The box the fill tool is dragging (what has its colour is filled when the button comes up).
+    pub fill_draft: Option<FRect>,
     /// The text item being typed into.
     pub editing: Option<u32>,
     /// The rectangle chosen with the area tool.
@@ -764,6 +764,7 @@ impl Doc {
             connect_steps: false,
             draft: None,
             crop_draft: None,
+            fill_draft: None,
             editing: None,
             area: None,
             clip: None,
@@ -823,6 +824,7 @@ impl Doc {
         self.next_id = s.next_id;
         self.draft = None;
         self.crop_draft = None;
+        self.fill_draft = None;
         self.editing = None;
         self.area = None;
         self.nudged = None;
@@ -1045,8 +1047,6 @@ impl Doc {
     }
 
     /// A background in a new colour (the changed pixels of `bitmap`, its top-left at `at`) is put on the picture: one step.
-    // (nothing calls this until the Fill tool is wired up; remove this line then)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn recolour(&mut self, at: PtF, bitmap: Arc<Bitmap>) {
         self.finish_edit();
         self.push_undo();
@@ -1087,7 +1087,7 @@ impl Doc {
             self.finish_edit();
             return true;
         }
-        if self.draft.take().is_some() || self.area.take().is_some() {
+        if self.draft.take().is_some() || self.fill_draft.take().is_some() || self.area.take().is_some() {
             return true;
         }
         self.selected.take().is_some()

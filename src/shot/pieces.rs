@@ -13,17 +13,23 @@ use gpui_kit::*;
 
 use super::annotate::Annot;
 use super::finish::Source;
-use crate::annot::model::{Bitmap, Color, FRect, Item, Kind, PtF, Tool};
+use crate::annot::model::{self, Bitmap, Color, FRect, Item, Kind, PtF, Tool};
 use crate::annot::raster;
+use crate::annot::recolour::recolour;
 use crate::rect::Rect;
 use crate::snip::frame::{Frame, Part, crop_parts};
 
 impl Annot {
     /// The picture inside `rect` as it stands.
     fn composite(&self, sources: &[Source], rect: Rect) -> Option<Frame> {
+        self.composite_of(sources, rect, &self.doc.items)
+    }
+
+    /// The picture inside `rect` with these items on it.
+    fn composite_of<'a>(&self, sources: &[Source], rect: Rect, items: impl IntoIterator<Item = &'a Item>) -> Option<Frame> {
         let parts: Vec<_> = sources.iter().map(Source::part).collect();
         let mut f = crop_parts(&parts, rect)?;
-        let items: Vec<Item> = self.doc.items.iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).cloned().collect();
+        let items: Vec<Item> = items.into_iter().filter(|i| !matches!(i.kind, Kind::Spotlight(_))).cloned().collect();
         raster::render(&mut f, (rect.left, rect.top), &items, self.doc.connect_steps).then_some(f)
     }
 
@@ -40,9 +46,32 @@ impl Annot {
         let part = Part { rect: sel, width: whole.width, height: whole.height, bgra: &whole.bgra, light: None };
         let f = crop_parts(&[part], rect)?;
         let bitmap = Bitmap::new(f.width, f.height, f.bgra);
+        self.register(&bitmap)?;
+        Some((bitmap, around))
+    }
+
+    /// The overlay can only draw a bitmap it has a picture of.
+    fn register(&mut self, bitmap: &Bitmap) -> Option<()> {
         let image = image::RgbaImage::from_raw(bitmap.w, bitmap.h, bitmap.bgra.clone())?;
         self.images.insert(bitmap.id, Arc::new(RenderImage::new(vec![image::Frame::new(image)])));
-        Some((bitmap, around))
+        Some(())
+    }
+
+    /// The fill tool: the background at `from` takes the current colour, the connected area of it or with `within` all of it in
+    /// that box. Returns whether anything changed (then one item was made).
+    pub fn fill(&mut self, sources: &[Source], from: PtF, within: Option<FRect>) -> bool {
+        let sel = self.doc.sel;
+        // (without the drawings on top of the picture: they are not filled, and they stay on top of the fill)
+        let Some(f) = self.composite_of(sources, sel, model::picture_layer(&self.doc.items)) else { return false };
+        let seed = ((from.0.floor() as i32 - sel.left).clamp(0, sel.width() - 1), (from.1.floor() as i32 - sel.top).clamp(0, sel.height() - 1));
+        let within = within.map(|r| Rect::new(r.l as i32 - sel.left, r.t as i32 - sel.top, r.r as i32 - sel.left, r.b as i32 - sel.top));
+        let Some(r) = recolour(&f.bgra, f.width, f.height, seed, within, self.doc.color) else { return false };
+        let bitmap = Bitmap::new(r.area.width() as u32, r.area.height() as u32, r.bgra);
+        if self.register(&bitmap).is_none() {
+            return false;
+        }
+        self.doc.recolour(((sel.left + r.area.left) as f32, (sel.top + r.area.top) as f32), bitmap);
+        true
     }
 
     /// An eraser stroke begins at `p`: it takes the colour of a ring around the brush there. Only the box of the ring is put
@@ -292,6 +321,85 @@ mod tests {
                 assert_eq!(bitmap.bgra[i..i + 4], whole.pixel(23 + x, 18 + y), "{x},{y}");
             }
         }
+    }
+
+    #[test]
+    fn a_fill_recolours_the_background_and_a_second_one_recolours_it_again() {
+        let (src, mut a) = (sources(), annot());
+        a.doc.color = Color(0, 255, 0);
+        assert!(a.fill(&src, (5.0, 5.0), None));
+        assert_eq!(export(&a, &src).pixel(80, 80), [0, 255, 0, 255]);
+        assert_eq!(export(&a, &src).pixel(27, 27), [0, 0, 255, 255]);
+        assert!(!a.fill(&src, (5.0, 5.0), None), "already that colour");
+        assert_eq!(a.doc.undo_depth(), 1);
+        a.doc.color = Color(255, 0, 0);
+        assert!(a.fill(&src, (5.0, 5.0), None));
+        assert_eq!(export(&a, &src).pixel(80, 80), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_fill_never_brings_back_what_a_censor_hides() {
+        let (src, mut a) = (sources(), annot());
+        a.doc.tool = Tool::Censor;
+        let mut c = a.doc.new_item(Kind::Censor { r: SQUARE, mode: CensorMode::Solid });
+        c.color = Color(200, 200, 200);
+        a.doc.add(c);
+        a.doc.color = Color(0, 255, 0);
+        assert!(a.fill(&src, (5.0, 5.0), None));
+        let f = export(&a, &src);
+        assert_eq!(f.pixel(22, 22), [0, 255, 0, 255], "the block was page colour, and is filled with it");
+        assert_eq!(f.pixel(27, 27), [0, 255, 0, 255], "no red comes through");
+    }
+
+    #[test]
+    fn a_censor_moved_after_a_fill_still_hides_what_is_under_it() {
+        let (src, mut a) = (sources(), annot());
+        a.doc.tool = Tool::Censor;
+        let mut c = a.doc.new_item(Kind::Censor { r: FRect { l: 60.0, t: 60.0, r: 74.0, b: 74.0 }, mode: CensorMode::Solid });
+        c.color = Color(255, 0, 255);
+        let id = a.doc.add(c);
+        a.doc.color = Color(0, 255, 0);
+        assert!(a.fill(&src, (5.0, 5.0), None));
+        let moved = a.doc.item(id).unwrap().moved((-42.0, -42.0));
+        a.doc.replace_item(id, moved);
+        let f = export(&a, &src);
+        for (x, y) in (18..32).flat_map(|y| (18..32).map(move |x| (x, y))) {
+            assert_eq!(f.pixel(x, y), [255, 0, 255, 255], "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_fill_in_a_snip_away_from_the_screens_corner_lands_where_it_was_made() {
+        // a monitor left of and above the main one; the snip begins at (-90, -80) of the virtual screen
+        let screen = Rect::new(-100, -100, 0, 0);
+        let mut f = Frame::filled(100, 100, BACK);
+        for y in 20..30usize {
+            for x in 20..30usize {
+                let i = (y * 100 + x) * 4;
+                f.bgra[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+        let src = vec![Source::from_frame(screen, f).unwrap()];
+        let sel = Rect::new(-90, -80, -40, -30);
+        let mut a = Annot::new(sel, screen, 1.0);
+        a.doc.color = Color(0, 255, 0);
+        let shown = |a: &Annot| {
+            let parts: Vec<_> = src.iter().map(Source::part).collect();
+            let mut f = super::crop_parts(&parts, sel).unwrap();
+            assert!(raster::render(&mut f, (sel.left, sel.top), &a.doc.items, a.doc.connect_steps));
+            f
+        };
+        // a click in the red square (10..20 of the snip across, 0..10 down) recolours just that
+        assert!(a.fill(&src, (-75.5, -75.5), None));
+        let f = shown(&a);
+        assert_eq!((f.pixel(10, 0), f.pixel(19, 9)), ([0, 255, 0, 255], [0, 255, 0, 255]));
+        assert_eq!((f.pixel(9, 0), f.pixel(20, 9), f.pixel(10, 10)), (BACK, BACK, BACK));
+        // a box recolours its own part of the page and no more
+        a.doc.color = Color(255, 0, 0);
+        assert!(a.fill(&src, (-60.0, -50.0), Some(FRect { l: -60.0, t: -50.0, r: -50.0, b: -40.0 })));
+        let f = shown(&a);
+        assert_eq!((f.pixel(30, 30), f.pixel(39, 39)), ([0, 0, 255, 255], [0, 0, 255, 255]));
+        assert_eq!((f.pixel(29, 30), f.pixel(40, 39), f.pixel(30, 40)), (BACK, BACK, BACK));
     }
 
     #[test]
