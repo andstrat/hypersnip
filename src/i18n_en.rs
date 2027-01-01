@@ -24,6 +24,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Censor", "Censor"),
     ("Cut out an area", "Cut out an area"),
     ("Eraser", "Eraser"),
+    ("Fill", "Fill"),
     ("Magnifying glass", "Magnifying glass"),
     ("Cut the area (Ctrl+X)", "Cut the area (Ctrl+X)"),
     ("Copy the area (Ctrl+C)", "Copy the area (Ctrl+C)"),

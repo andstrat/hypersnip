@@ -307,6 +307,7 @@ pub fn tool_name(tool: Tool) -> &'static str {
         Tool::Number => t!("Numbered marker"),
         Tool::Censor => t!("Censor"),
         Tool::Eraser => t!("Eraser"),
+        Tool::Fill => t!("Fill"),
         Tool::Lens => t!("Magnifying glass"),
         Tool::Spotlight => t!("Spotlight"),
         Tool::Crop => t!("Crop"),

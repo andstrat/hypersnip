@@ -1,7 +1,7 @@
 //! The export: the annotations drawn onto the captured pixels, on the CPU, at the capture's own pixel scale (the items are in device
 //! pixels of the virtual screen, so a snip over a 150 % monitor is annotated in the pixels it is made of, not in logical ones).
 //!
-//! ORDER. The censors are applied FIRST, to the captured pixels (they hide what was captured; an arrow drawn over a censored area
+//! ORDER. The censors and background fills are applied FIRST, to the captured pixels (they hide what was captured; an arrow drawn over a censored area
 //! stays visible, and the overlay draws its censor previews under the other items the same way). Then the other items go on in z-order,
 //! with all the spotlights as one dim at the place of the lowest of them (two spotlights light two places, they do not dim twice).
 //! Shapes are anti-aliased by tiny-skia; text is a coverage mask from GDI (`gdi_text`).
@@ -94,6 +94,10 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
                 let at = local(*at);
                 blit(&mut pm, bitmap, (at.0.round() as i32, at.1.round() as i32));
             }
+            Kind::Recolour { at, bitmap } => {
+                let at = local(*at);
+                blit_changed(&mut pm, bitmap, (at.0.round() as i32, at.1.round() as i32));
+            }
             Kind::Fill(r) => {
                 let r = local_rect(r);
                 if let Some(rect) = tiny_skia::Rect::from_ltrb(r.l, r.t, r.r, r.b) {
@@ -112,6 +116,10 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
                         Kind::Piece { at, bitmap } => {
                             let at = local(*at);
                             blit(&mut seen, bitmap, (at.0.round() as i32, at.1.round() as i32));
+                        }
+                        Kind::Recolour { at, bitmap } => {
+                            let at = local(*at);
+                            blit_changed(&mut seen, bitmap, (at.0.round() as i32, at.1.round() as i32));
                         }
                         Kind::Fill(r) => {
                             let r = local_rect(r);
@@ -254,6 +262,27 @@ fn blit(pm: &mut Pixmap, b: &model::Bitmap, at: (i32, i32)) {
                 continue;
             }
             let s = (y as usize * b.w as usize + x as usize) * 4;
+            let d = (dy as usize * pw as usize + dx as usize) * 4;
+            data[d..d + 4].copy_from_slice(&[b.bgra[s + 2], b.bgra[s + 1], b.bgra[s], 255]);
+        }
+    }
+}
+
+/// A background fill's: only the pixels it changed, those with an alpha. (Not for pieces: a captured picture's alpha is not to be
+/// trusted.)
+fn blit_changed(pm: &mut Pixmap, b: &model::Bitmap, at: (i32, i32)) {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let data = pm.data_mut();
+    for y in 0..b.h as i32 {
+        for x in 0..b.w as i32 {
+            let (dx, dy) = (at.0 + x, at.1 + y);
+            if dx < 0 || dy < 0 || dx >= pw || dy >= ph {
+                continue;
+            }
+            let s = (y as usize * b.w as usize + x as usize) * 4;
+            if b.bgra[s + 3] == 0 {
+                continue;
+            }
             let d = (dy as usize * pw as usize + dx as usize) * 4;
             data[d..d + 4].copy_from_slice(&[b.bgra[s + 2], b.bgra[s + 1], b.bgra[s], 255]);
         }
@@ -523,6 +552,28 @@ mod tests {
         render(&mut f2, (0, 0), &[mk], false);
         let p = at(&f2, 70, 100);
         assert!(p[0] > 100 && p[0] < 255 && p[2] == 255 && p[1] == p[0], "translucent: {p:?}");
+    }
+
+    #[test]
+    fn a_fill_paints_only_the_pixels_it_changed() {
+        // 2 x 1 bitmap: first pixel red and opaque, second with alpha 0, over a white frame
+        let bitmap = model::Bitmap::new(2, 1, vec![0, 0, 255, 255, 0, 0, 0, 0]);
+        let item = model::Item { id: 1, kind: Kind::Recolour { at: (1.0, 1.0), bitmap }, color: Color(0, 0, 0), width: 0.0 };
+        let mut f = Frame::filled(4, 4, [255, 255, 255, 255]);
+        assert!(render(&mut f, (0, 0), &[item], false));
+        assert_eq!(f.pixel(1, 1), [0, 0, 255, 255]);
+        assert_eq!(f.pixel(2, 1), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_magnifying_glass_shows_a_fill_made_after_it() {
+        // a fill that changes only the 20 x 20 px around the glass's middle
+        let bitmap = model::Bitmap::new(20, 20, [0, 0, 255, 255].repeat(400));
+        let glass = model::Item { id: 1, kind: Kind::Lens { at: (100.0, 100.0) }, color: Color(0, 0, 0), width: 40.0 };
+        let fill = model::Item { id: 2, kind: Kind::Recolour { at: (90.0, 90.0), bitmap }, color: Color(0, 0, 0), width: 0.0 };
+        let mut f = flat(200, 200, [255, 255, 255]);
+        assert!(render(&mut f, (0, 0), &[glass, fill], false));
+        assert_eq!(at(&f, 116, 100), [0, 0, 255], "outside the fill, but the glass shows the filled middle there");
     }
 
     #[test]

@@ -100,6 +100,8 @@ pub enum Tool {
     Censor,
     Lens,
     Eraser,
+    /// A background in a new colour, what stands on it left in place.
+    Fill,
     Spotlight,
     Crop,
     Picker,
@@ -107,7 +109,7 @@ pub enum Tool {
 
 impl Tool {
     /// The bar's order.
-    pub const ALL: [Tool; 16] = [Tool::Select, Tool::Area, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Lens, Tool::Eraser, Tool::Spotlight, Tool::Crop, Tool::Picker];
+    pub const ALL: [Tool; 17] = [Tool::Select, Tool::Area, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Lens, Tool::Eraser, Tool::Fill, Tool::Spotlight, Tool::Crop, Tool::Picker];
 
     /// The single letter that picks it.
     pub fn letter(self) -> char {
@@ -124,6 +126,7 @@ impl Tool {
             Tool::Number => 'N',
             Tool::Censor => 'B',
             Tool::Eraser => 'E',
+            Tool::Fill => 'F',
             Tool::Lens => 'G',
             Tool::Spotlight => 'H',
             Tool::Crop => 'C',
@@ -190,28 +193,36 @@ pub enum Kind {
     /// A magnifying glass: a disc of radius `width` around `at` that shows what lies under its middle, [`LENS_ZOOM`] times as large,
     /// with a ring in the item's colour.
     Lens { at: PtF },
+    /// A background recoloured: only the pixels of `bitmap` with an alpha are laid over the picture, its top-left at `at`.
+    Recolour { at: PtF, bitmap: Arc<Bitmap> },
 }
 
 impl Kind {
     /// What hides or replaces a part of the picture. A magnifying glass reads the picture with all of these applied, the later ones
     /// too: enlarged, a part of what was hidden would otherwise show beside it.
     pub fn hides(&self) -> bool {
-        matches!(self, Kind::Censor { .. } | Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_))
+        matches!(self, Kind::Censor { .. } | Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_) | Kind::Recolour { .. })
     }
 
     /// Pieces, fills, eraser strokes and magnifying glasses change the picture itself: they cover whatever was there before them.
     pub fn covers(&self) -> bool {
         matches!(self, Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_) | Kind::Lens { .. })
     }
+
+    /// Part of the picture itself, not a drawing on it. (A censor and a background fill do not cover: they go under the drawings.)
+    pub fn is_picture(&self) -> bool {
+        self.covers() || matches!(self, Kind::Censor { .. } | Kind::Recolour { .. })
+    }
 }
 
-/// The order the items are drawn in, on the screen and in the file: the order they were made in, except that a censor goes under the
-/// drawings, but never under a piece, a fill or an eraser stroke made before it (a pasted piece could otherwise not be censored).
+/// The order the items are drawn in, on the screen and in the file: the order they were made in, except that a censor and a background
+/// fill go under the drawings, but never under a piece, a fill or an eraser stroke made before them (a pasted piece could otherwise not
+/// be censored).
 pub fn paint_order<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
     let mut out: Vec<&Item> = Vec::new();
     let mut censor_at = 0;
     for it in items {
-        if matches!(it.kind, Kind::Censor { .. }) {
+        if matches!(it.kind, Kind::Censor { .. } | Kind::Recolour { .. }) {
             out.insert(censor_at, it);
             censor_at += 1;
         } else {
@@ -224,6 +235,16 @@ pub fn paint_order<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Ite
     out
 }
 
+/// The picture as it is, without the drawings on top of it: [`paint_order`] up to the last item that is part of the picture. (The
+/// drawings before that one stay: what covers them has to cover them here too.)
+// (nothing calls this until the Fill tool is wired up; remove this line then)
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn picture_layer<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
+    let mut order = paint_order(items);
+    order.truncate(order.iter().rposition(|i| i.kind.is_picture()).map_or(0, |i| i + 1));
+    order
+}
+
 /// Where in [`paint_order`] the arrows between numbered markers go: under the first marker, so that what covers the picture later
 /// covers them too.
 pub fn connectors_at(order: &[&Item]) -> Option<usize> {
@@ -231,10 +252,10 @@ pub fn connectors_at(order: &[&Item]) -> Option<usize> {
 }
 
 /// Where in [`paint_order`] the spotlights' dim goes (before the item at this index; the length: after all): at the first spotlight, but
-/// over every piece, fill, eraser stroke and censor, so that what was moved afterwards is dimmed like the rest of the picture.
+/// over every piece, fill, eraser stroke, censor and background fill, so that what was moved afterwards is dimmed like the rest of the picture.
 pub fn dim_at(order: &[&Item]) -> Option<usize> {
     let first = order.iter().position(|i| matches!(i.kind, Kind::Spotlight(_)))?;
-    let changed = order.iter().rposition(|i| i.kind.covers() || matches!(i.kind, Kind::Censor { .. })).map_or(0, |i| i + 1);
+    let changed = order.iter().rposition(|i| i.kind.is_picture()).map_or(0, |i| i + 1);
     Some(first.max(changed))
 }
 
@@ -309,7 +330,7 @@ impl Item {
     pub fn bounds(&self) -> FRect {
         let pad = match &self.kind {
             Kind::Marker(_) => self.width * MARKER_FACTOR / 2.0,
-            Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) | Kind::Piece { .. } | Kind::Fill(_) => 0.0,
+            Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) | Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. } => 0.0,
             Kind::Lens { .. } => lens_ring(self.width) / 2.0,
             _ => self.width / 2.0,
         };
@@ -324,7 +345,7 @@ impl Item {
             Kind::Censor { r, .. } => *r,
             Kind::Text { at, ext, .. } => FRect { l: at.0, t: at.1, r: at.0 + ext.0, b: at.1 + ext.1 },
             Kind::Pencil(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
-            Kind::Piece { at, bitmap } => FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 },
+            Kind::Piece { at, bitmap } | Kind::Recolour { at, bitmap } => FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 },
             Kind::Fill(r) => *r,
             Kind::Lens { at } => FRect::from_pts(*at, *at).inflate(self.width),
             Kind::Number { at, arrow, label, label_ext, .. } => {
@@ -364,6 +385,8 @@ impl Item {
             }
             Kind::Text { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => self.bounds().inflate(tol).contains(p),
             Kind::Piece { .. } | Kind::Fill(_) => self.bounds().contains(p),
+            // (part of the picture: never picked up)
+            Kind::Recolour { .. } => false,
             Kind::Erase(v) => polyline_hit(v, p, half),
             Kind::Lens { at } => ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= self.width + tol,
             Kind::Pencil(v) => polyline_hit(v, p, half + tol),
@@ -397,6 +420,7 @@ impl Item {
             Kind::Fill(r) => Kind::Fill(r.translate(d)),
             Kind::Erase(v) => Kind::Erase(v.iter().map(|p| mv(*p)).collect()),
             Kind::Lens { at } => Kind::Lens { at: mv(*at) },
+            Kind::Recolour { at, bitmap } => Kind::Recolour { at: ((at.0 + d.0).round(), (at.1 + d.1).round()), bitmap: bitmap.clone() },
         };
         Item { kind, ..self.clone() }
     }
@@ -832,8 +856,16 @@ impl Doc {
 
     /// The item `id` is now `item` (a drag of it; the history step is the caller's).
     pub fn replace_item(&mut self, id: u32, item: Item) {
-        if let Some(i) = self.item_mut(id) {
-            *i = item;
+        let Some(ix) = self.items.iter().position(|i| i.id == id) else { return };
+        let censor = matches!(item.kind, Kind::Censor { .. });
+        self.items[ix] = item;
+        // (a fill is a stencil, clear where the text was: a censor left under it would not hide text it is moved onto)
+        if censor
+            && let Some(last) = self.items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. }))
+            && last > ix
+        {
+            let it = self.items.remove(ix);
+            self.items.insert(last, it);
         }
     }
 
@@ -882,7 +914,10 @@ impl Doc {
     pub fn top_hit(&self, p: PtF) -> Option<u32> {
         let tol = self.tolerance();
         // (a hole or an eraser stroke is not picked up, and neither is what lies under it)
-        self.items.iter().rev().find(|i| i.hit(p, tol)).filter(|i| !matches!(i.kind, Kind::Fill(_) | Kind::Erase(_))).map(|i| i.id)
+        let (ix, it) = self.items.iter().enumerate().rev().find(|(_, i)| i.hit(p, tol))?;
+        // (nor a piece or a glass from before a background fill: moved, it would slide under the fill and leave a ghost)
+        let filled_over = matches!(it.kind, Kind::Piece { .. } | Kind::Lens { .. }) && self.items[ix + 1..].iter().any(|i| matches!(i.kind, Kind::Recolour { .. }));
+        (!filled_over && !matches!(it.kind, Kind::Fill(_) | Kind::Erase(_))).then_some(it.id)
     }
 
     /// The width a new item of the current tool gets.
@@ -998,6 +1033,17 @@ impl Doc {
         self.selected = None;
     }
 
+    /// A background in a new colour (the changed pixels of `bitmap`, its top-left at `at`) is put on the picture: one step.
+    // (nothing calls this until the Fill tool is wired up; remove this line then)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn recolour(&mut self, at: PtF, bitmap: Arc<Bitmap>) {
+        self.finish_edit();
+        self.push_undo();
+        self.push_item(Kind::Recolour { at, bitmap }, self.color);
+        self.area = None;
+        self.selected = None;
+    }
+
     /// The area becomes a piece that can be dragged, with `fill` left behind: one step. Returns the piece's id.
     pub fn lift(&mut self, bitmap: Arc<Bitmap>, r: FRect, fill: Color) -> u32 {
         self.clear_area(r, fill);
@@ -1053,7 +1099,7 @@ impl Doc {
     pub fn set_size(&mut self, ix: usize) {
         self.size = ix.min(2);
         let Some(id) = self.selected else { return };
-        let Some(tool) = self.item(id).filter(|i| !matches!(i.kind, Kind::Piece { .. } | Kind::Fill(_))).map(|i| tool_of(&i.kind)) else { return };
+        let Some(tool) = self.item(id).filter(|i| !matches!(i.kind, Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. })).map(|i| tool_of(&i.kind)) else { return };
         let saved = self.tool;
         self.tool = tool;
         let w = self.new_width();
@@ -1218,6 +1264,7 @@ pub fn tool_of(k: &Kind) -> Tool {
         Kind::Piece { .. } | Kind::Fill(_) => Tool::Area,
         Kind::Erase(_) => Tool::Eraser,
         Kind::Lens { .. } => Tool::Lens,
+        Kind::Recolour { .. } => Tool::Fill,
     }
 }
 
@@ -1238,11 +1285,45 @@ mod tests {
     #[test]
     fn the_tool_letters_are_the_ones_of_the_brief_and_unique() {
         let letters: String = Tool::ALL.iter().map(|t| t.letter()).collect();
-        assert_eq!(letters, "SXALROTPMNBGEHCI");
+        assert_eq!(letters, "SXALROTPMNBGEFHCI");
         for t in Tool::ALL {
             assert_eq!(Tool::of_letter(t.letter().to_ascii_lowercase()), Some(t));
         }
         assert_eq!(Tool::of_letter('q'), None);
+    }
+
+    #[test]
+    fn a_fill_lies_over_the_picture_and_under_the_drawings() {
+        let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+        d.tool = Tool::Line;
+        let line = d.new_item(Kind::Line { a: (10.0, 10.0), b: (60.0, 10.0) });
+        let line = d.add(line);
+        d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+        let order = paint_order(&d.items);
+        assert!(matches!(order[0].kind, Kind::Recolour { .. }));
+        assert_eq!(order[1].id, line);
+        assert_eq!(d.top_hit((30.0, 10.0)), Some(line), "the drawing is still picked up");
+        assert_eq!(d.top_hit((30.0, 50.0)), None, "a fill is not");
+        assert_eq!(picture_layer(&d.items).len(), 1);
+        assert!(order[0].kind.hides() && !order[0].kind.covers());
+        d.undo();
+        assert_eq!(d.items.len(), 1);
+    }
+
+    #[test]
+    fn a_censor_moved_after_a_fill_goes_over_it_and_a_piece_under_a_fill_is_left_alone() {
+        let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+        d.tool = Tool::Censor;
+        let censor = d.new_item(Kind::Censor { r: FRect { l: 10.0, t: 10.0, r: 30.0, b: 30.0 }, mode: CensorMode::Solid });
+        let censor = d.add(censor);
+        let piece = d.new_item(Kind::Piece { at: (60.0, 60.0), bitmap: Bitmap::new(10, 10, vec![255; 400]) });
+        let piece = d.add(piece);
+        assert_eq!(d.top_hit((65.0, 65.0)), Some(piece));
+        d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+        assert_eq!(d.top_hit((65.0, 65.0)), None, "the piece is part of the filled picture now");
+        let moved = d.item(censor).unwrap().moved((40.0, 0.0));
+        d.replace_item(censor, moved);
+        assert_eq!(paint_order(&d.items).last().unwrap().id, censor);
     }
 
     #[test]

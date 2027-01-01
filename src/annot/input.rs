@@ -109,7 +109,7 @@ mod tests {
         for (vk, tool) in [(0x41, Tool::Arrow), (0x4C, Tool::Line), (0x52, Tool::Rect), (0x4F, Tool::Ellipse), (0x54, Tool::Text), (0x50, Tool::Pencil), (0x4D, Tool::Marker)] {
             assert_eq!(command(&key(vk), false), Some(Command::Tool(tool)));
         }
-        for (vk, tool) in [(0x4E, Tool::Number), (0x42, Tool::Censor), (0x48, Tool::Spotlight), (0x43, Tool::Crop), (0x49, Tool::Picker), (0x53, Tool::Select), (0x58, Tool::Area), (0x45, Tool::Eraser), (0x47, Tool::Lens)] {
+        for (vk, tool) in [(0x4E, Tool::Number), (0x42, Tool::Censor), (0x48, Tool::Spotlight), (0x43, Tool::Crop), (0x49, Tool::Picker), (0x53, Tool::Select), (0x58, Tool::Area), (0x45, Tool::Eraser), (0x47, Tool::Lens), (0x46, Tool::Fill)] {
             assert_eq!(command(&key(vk), false), Some(Command::Tool(tool)));
         }
         assert_eq!(command(&key(0x51), false), None, "Q is nothing");

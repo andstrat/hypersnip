@@ -25,12 +25,13 @@ pub fn toolbar_width(labels: f32) -> f32 {
 /// The gap between the top of the monitor and the toolbar, logical px.
 pub const TOOLBAR_TOP: f32 = 20.0;
 
-/// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is that of its widest row, the second with a
-/// picked colour: 8 on each side; ten swatches of 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo,
-/// copy, save, save as, pin, OCR and close (8 of 32, 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the
-/// groups. 688 in all, 690 with a pixel of room on each side. (The first row is narrower: 16 tools, 655 with the censor's choices or the area's buttons.)
+/// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is set by its widest row, the first with the
+/// censor's choices or the area's buttons: 8 on each side; 17 tools of 32 with 2 between (576); a line of 9 and three buttons of 32
+/// with 2 before each (113). 705 in all, 724 leaves 19 to spare. (The second row is narrower, 688 with a picked colour: ten swatches of
+/// 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo, copy, save, save as, pin, OCR and close (8 of 32,
+/// 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the groups.)
 /// It was 740, and 60 to 80 px stood empty at the right of both rows.
-pub const ANNOT_BAR_W: f32 = 690.0;
+pub const ANNOT_BAR_W: f32 = 724.0;
 pub const ANNOT_BAR_H: f32 = 88.0;
 pub const ANNOT_BAR_GAP: f32 = 12.0;
 

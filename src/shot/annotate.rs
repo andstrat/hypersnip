@@ -365,7 +365,7 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
             flush!();
         }
         match &it.kind {
-            Kind::Piece { at, bitmap } => {
+            Kind::Piece { at, bitmap } | Kind::Recolour { at, bitmap } => {
                 flush!();
                 if let Some(image) = a.images.get(&bitmap.id) {
                     inner = inner.child(picture(image, FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 }));
@@ -619,7 +619,7 @@ fn paint_item(it: &Item, v: &View, s: f32, editing: bool, accent: Hsla, window: 
             window.paint_quad(quad(b, px(it.width / s), hsla(0., 0., 0., 0.), px(model::lens_ring(it.width) / s), col, BorderStyle::Solid));
         }
         // (a picture element of the layer, not paint)
-        Kind::Piece { .. } => {}
+        Kind::Piece { .. } | Kind::Recolour { .. } => {}
         Kind::Spotlight(r) => {
             // (its dim is painted for all of them together; the frame shows where this one is)
             window.paint_quad(outline(lrect(v, *r), hsla(0., 0., 1., 0.7), BorderStyle::Dashed));

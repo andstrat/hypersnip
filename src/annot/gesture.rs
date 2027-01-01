@@ -149,6 +149,8 @@ impl Gesture {
                 }
             }
             Tool::Picker => self.drag = Drag::Pick,
+            // (clicking and dragging a fill come next)
+            Tool::Fill => self.drag = Drag::Idle,
             Tool::Crop => {
                 d.crop_draft = Some(FRect::from_pts(p, p));
                 self.drag = Drag::Crop { start: p };

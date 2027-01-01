@@ -49,6 +49,7 @@ fn tool_icon(t: Tool) -> IconName {
         Tool::Number => IconName::Hash,
         Tool::Censor => IconName::EyeOff,
         Tool::Eraser => IconName::Eraser,
+        Tool::Fill => IconName::PaintRoller,
         Tool::Lens => IconName::ZoomIn,
         Tool::Spotlight => IconName::Lightbulb,
         Tool::Crop => IconName::Crop,
