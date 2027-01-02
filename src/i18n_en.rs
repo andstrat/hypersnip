@@ -322,6 +322,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Save folder", "Save folder"),
     ("Empty: the Screenshots folder in Pictures", "Empty: the Screenshots folder in Pictures"),
     ("Save every snip automatically", "Save every snip automatically"),
+    ("Open the folder after saving", "Open the folder after saving"),
+    ("Shows the saved file in its folder, also for GIFs and for every snip that is saved automatically", "Shows the saved file in its folder, also for GIFs and for every snip that is saved automatically"),
     ("Play a sound when a snip is done", "Play a sound when a snip is done"),
     ("A short chime once a snip is copied or a GIF is saved; silent under Windows' No Sounds scheme", "A short chime once a snip is copied or a GIF is saved; silent under Windows' No Sounds scheme"),
     ("Copy as soon as a region is drawn", "Copy as soon as a region is drawn"),

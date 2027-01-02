@@ -197,6 +197,12 @@ pub fn autosave() -> &'static str {
 pub fn autosave_hint() -> &'static str {
     t!("Off: a snip is only copied to the clipboard, and its notice offers Save")
 }
+pub fn open_after_save() -> &'static str {
+    t!("Open the folder after saving")
+}
+pub fn open_after_save_hint() -> &'static str {
+    t!("Shows the saved file in its folder, also for GIFs and for every snip that is saved automatically")
+}
 pub fn sound() -> &'static str {
     t!("Play a sound when a snip is done")
 }

@@ -1884,6 +1884,18 @@
   "en": "Save every snip automatically"
  },
  {
+  "id": "0d668002",
+  "key": "Open the folder after saving",
+  "tr": "Open the folder after saving",
+  "en": "Open the folder after saving"
+ },
+ {
+  "id": "1532cc25",
+  "key": "Shows the saved file in its folder, also for GIFs and for every snip that is saved automatically",
+  "tr": "Shows the saved file in its folder, also for GIFs and for every snip that is saved automatically",
+  "en": "Shows the saved file in its folder, also for GIFs and for every snip that is saved automatically"
+ },
+ {
   "id": "f980765a",
   "key": "Play a sound when a snip is done",
   "tr": "Play a sound when a snip is done",

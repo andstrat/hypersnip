@@ -135,6 +135,8 @@ pub struct Settings {
     pub last_save_as_dir: String,
     /// Save every snip without asking (the notice's Save button is then not offered).
     pub autosave: bool,
+    /// The folder of a saved snip or GIF opens with the file selected (`snip::save::open_saved`). Off by default.
+    pub open_after_save: bool,
     /// A region is copied as soon as it is drawn, with no annotation step (the way Snipping Tool's Win+Shift+S works). Off: the
     /// annotation bar comes up and Enter or Ctrl+C finishes the snip.
     pub instant: bool,
@@ -183,6 +185,7 @@ impl Default for Settings {
             sub_folder: DEFAULT_SUB_FOLDER.into(),
             last_save_as_dir: String::new(),
             autosave: false,
+            open_after_save: false,
             instant: false,
             snip_loupe: false,
             format: Format::Png,
@@ -223,6 +226,9 @@ impl Settings {
         }
         if let Some(v) = table.get("autosave").and_then(|v| v.as_bool()) {
             s.autosave = v;
+        }
+        if let Some(v) = table.get("open_after_save").and_then(|v| v.as_bool()) {
+            s.open_after_save = v;
         }
         if let Some(v) = table.get("instant").and_then(|v| v.as_bool()) {
             s.instant = v;
@@ -292,6 +298,7 @@ impl Settings {
             t.insert("last_save_as_dir".into(), self.last_save_as_dir.clone().into());
         }
         t.insert("autosave".into(), self.autosave.into());
+        t.insert("open_after_save".into(), self.open_after_save.into());
         t.insert("instant".into(), self.instant.into());
         t.insert("snip_loupe".into(), self.snip_loupe.into());
         t.insert("format".into(), self.format.code().into());
@@ -624,7 +631,7 @@ mod tests {
     #[test]
     fn the_defaults_do_nothing_beyond_the_clipboard() {
         let s = Settings::default();
-        assert!(!s.autosave && !s.instant && !s.snip_loupe && !s.copy_file && !s.start_with_windows && !s.pin_borderless);
+        assert!(!s.autosave && !s.open_after_save && !s.instant && !s.snip_loupe && !s.copy_file && !s.start_with_windows && !s.pin_borderless);
         assert!(s.sound, "the snip sound is on until turned off, as in rustyfiles' built-in snip");
         assert!(s.hotkey.is_empty() && s.save_dir.is_empty());
         assert_eq!((s.format, s.quality), (Format::Png, 90));
@@ -633,7 +640,7 @@ mod tests {
 
     #[test]
     fn it_round_trips() {
-        let s = Settings { save_dir: r"D:\shots".into(), sub_folder_on: true, sub_folder: r"%y\%mo".into(), last_save_as_dir: r"E:\other".into(), autosave: true, instant: true, snip_loupe: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true, markdown: true, projects: vec![project("Website", r"D:\web\shots"), project("Kiosk", r"\\nas\kiosk")], active_project: "Kiosk".into() };
+        let s = Settings { save_dir: r"D:\shots".into(), sub_folder_on: true, sub_folder: r"%y\%mo".into(), last_save_as_dir: r"E:\other".into(), autosave: true, open_after_save: true, instant: true, snip_loupe: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true, markdown: true, projects: vec![project("Website", r"D:\web\shots"), project("Kiosk", r"\\nas\kiosk")], active_project: "Kiosk".into() };
         assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
     }
 

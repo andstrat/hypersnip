@@ -21,7 +21,7 @@ use super::plan;
 use crate::rect::Rect;
 use crate::settings::{AfterSnip, Settings};
 use crate::snip::gif::{self, Progress};
-use crate::snip::save::{LocalTime, SaveError};
+use crate::snip::save::{LocalTime, SaveError, open_saved, show_in_folder};
 use crate::text;
 
 /// The panel of the recording that is on.
@@ -242,14 +242,6 @@ impl Render for RecorderView {
     }
 }
 
-/// Explorer opens the folder with the file selected.
-fn show_in_folder(path: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    // (the quotes go around the path alone: `arg` puts them around the whole "/select,..." when the name has a space, which every
-    // recording's has, and Explorer then opens Documents; issue 26)
-    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
-}
-
 /// The region was chosen with the GIF switch on: the overlay goes and the recording begins.
 pub(super) fn start(region: Rect, cx: &mut App) {
     // (the work is counted before the session goes, or a `--snip` process would end in between)
@@ -369,14 +361,16 @@ fn record_and_keep(region: Rect, seconds: u8, progress: Arc<Progress>, settings:
         }
     }
     let now = crate::snip::save::local_time();
-    Ok(keep_recording(&tmp, settings.target_folder(&now), &now, |own| {
+    let kept = keep_recording(&tmp, settings.target_folder(&now), &now, |own| {
         // (a scripted test run must not touch the user's own clipboard)
         #[cfg(debug_assertions)]
         if crate::testhook::no_clipboard() {
             return Ok(());
         }
         crate::snip::clip::SystemClipboard::new().and_then(|mut c| crate::snip::clip::copy_file(&mut c, own))
-    }))
+    });
+    open_saved(settings, Some(&kept.saved));
+    Ok(kept)
 }
 
 /// Saves the finished recording `tmp` into `folder` and gives the clipboard (`copy`) a file of its own. Whatever fails, the recording

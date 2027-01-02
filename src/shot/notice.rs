@@ -119,7 +119,9 @@ impl NoticeView {
         super::work_begin();
         let (tx, rx) = futures::channel::oneshot::channel();
         let spawned = std::thread::Builder::new().name("hypersnip-save".into()).spawn(move || {
-            let _ = tx.send(finish::save_now(&file, &settings, &stem));
+            let saved = finish::save_now(&file, &settings, &stem);
+            crate::snip::save::open_saved(&settings, Some(&saved));
+            let _ = tx.send(saved);
         });
         if spawned.is_err() {
             self.saving = false;

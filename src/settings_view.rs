@@ -796,6 +796,12 @@ impl Render for SettingsView {
                         switch("autosave", s.autosave, &look, cx, |this, cx| this.change(cx, |s| s.autosave = !s.autosave)),
                     ))
                     .child(row(
+                        text::open_after_save(),
+                        Some(text::open_after_save_hint()),
+                        &look,
+                        switch("open_after_save", s.open_after_save, &look, cx, |this, cx| this.change(cx, |s| s.open_after_save = !s.open_after_save)),
+                    ))
+                    .child(row(
                         text::instant(),
                         Some(text::instant_hint()),
                         &look,

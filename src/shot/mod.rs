@@ -1813,6 +1813,7 @@ fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Opt
                 made.outcome.saved = Some(res);
             }
         }
+        crate::snip::save::open_saved(&settings, made.outcome.saved.as_ref());
         let _ = tx.send((made, picked_dir, ocr_frame));
     });
     if let Err(e) = spawned {

@@ -25,6 +25,9 @@ are planned. It can already record short GIF clips (described below); longer rec
 
 * Sub folders: Settings can sort saved snips and GIFs into folders inside the save folder by a pattern such as `%y-%mo` or
   `%y\%mon` (date and time, running number, random, computer and user name; an Insert menu lists them). Off by default.
+* Open the folder after saving: with this on in Settings (off by default), every saved snip and GIF is shown in its folder, selected:
+  after Save, Save in the notice, "Save to another folder" and an automatic save. Nothing opens when a snip is only copied, when the
+  dialog is cancelled or when saving fails.
 * Projects: a name and a folder each, added in Settings. Once there is one, the snip's toolbar has a project button: its list has
   "No project" and every project with its folder, and the one chosen stays active, also after a restart, until you choose
   another. Saved snips and GIFs then go into its folder instead of the save folder (sub folders are made inside it), and "Save to
