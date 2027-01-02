@@ -4,7 +4,7 @@
 use crate::annot::boxed::{BoxChoice, Pattern, TextSize};
 use crate::annot::shapes::Heading;
 use crate::annot::text_layout::{Align, TextFont};
-use crate::annot::line::{Choice, Dash, End, Route};
+use crate::annot::line::{Choice, Dash, End, Route, LabelChoice, Place, Side};
 use crate::annot::model::Layer;
 use crate::annot::model::{CensorMode, Tool};
 use crate::i18n::{fill, t};
@@ -380,6 +380,25 @@ pub fn line_choice(choice: Choice) -> &'static str {
             End::Bar => t!("Bar"),
         },
     }
+}
+/// A button of the strip at a line's text. On a steep line above and below are left and right of it.
+pub fn label_choice(choice: LabelChoice, steep: bool) -> &'static str {
+    match choice {
+        LabelChoice::Side(Side::Above) if steep => t!("Left of the line"),
+        LabelChoice::Side(Side::Above) => t!("Above the line"),
+        LabelChoice::Side(Side::On) => t!("On the line"),
+        LabelChoice::Side(Side::Below) if steep => t!("Right of the line"),
+        LabelChoice::Side(Side::Below) => t!("Below the line"),
+        LabelChoice::Place(Place::Left) => t!("Along the line: left"),
+        LabelChoice::Place(Place::Right) => t!("Along the line: right"),
+        LabelChoice::Place(_) => t!("Along the line: centred"),
+        LabelChoice::Turn(_) => t!("Turn with line"),
+        LabelChoice::Font(font) => box_choice(BoxChoice::Font(font)),
+        LabelChoice::Size(_) => box_text_size(),
+    }
+}
+pub fn font_and_size() -> &'static str {
+    t!("Font and size")
 }
 pub fn box_options() -> &'static str {
     t!("Rectangle options")

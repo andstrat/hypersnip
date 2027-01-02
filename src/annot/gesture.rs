@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use super::boxed::Boxed;
+use super::line::Place;
 use super::model::{Bitmap, Color, Doc, FRect, Grip, Handle, Item, Kind, PtF, Tool, constrain_line, constrain_square, drag_box, resize_rect};
 use crate::rect::Rect;
 
@@ -24,6 +25,9 @@ enum Drag {
     Lift { from: PtF },
     MoveItem { id: u32, from: PtF, orig: Item, pushed: bool, was_selected: bool },
     GripItem { id: u32, grip: Grip, from: PtF, orig: Item, pushed: bool },
+    /// A line's text, slid along the line. `at`: where it stood, `press`: the place of the line nearest the press, so that it does
+    /// not jump to the pointer.
+    Label { id: u32, from: PtF, orig: Item, at: f32, press: f32, pushed: bool },
     /// A text's width grip.
     Width { id: u32, from: PtF, pushed: bool },
     /// Selecting in the text being typed.
@@ -62,6 +66,8 @@ impl Default for Gesture {
 
 /// A drag of less than this many pixels (times the unit) is a click.
 const CLICK_PX: f32 = 3.0;
+/// How near the middle of a line a dragged text is caught (logical px).
+const CATCH_PX: f32 = 8.0;
 
 fn clamp_into(p: PtF, r: &Rect) -> PtF {
     (p.0.clamp(r.left as f32, r.right as f32), p.1.clamp(r.top as f32, r.bottom as f32))
@@ -113,12 +119,16 @@ impl Gesture {
         let p = clamp_into(p, &d.sel);
         // the handles of the selected item; a line just drawn has them while its tool is still on
         let is_line = |i: &Item| matches!(i.kind, Kind::Arrow(_) | Kind::Line(_));
+        let near = d.tolerance() / 3.0;
+        let on_label = |i: &Item| matches!(&i.kind, Kind::Arrow(s) | Kind::Line(s) if s.text_at(p, i.width, near));
         let drawing_lines = matches!(d.tool, Tool::Arrow | Tool::Line);
         let drawing_boxes = matches!(d.tool, Tool::Rect | Tool::Ellipse | Tool::Shape);
         let held = |i: &&Item| d.tool == Tool::Select || (drawing_lines && is_line(i)) || (drawing_boxes && matches!(i.kind, Kind::Boxed(_)));
         if let Some(it) = d.selected.and_then(|id| d.item(id)).filter(held).cloned() {
             let reach = 7.0 * d.reach_unit();
-            if let Some((grip, _)) = d.grips_of(&it).into_iter().find(|(_, q)| dist(*q, p) <= reach) {
+            // (a handle in the middle of a part gives way to a double click, which types, and to the line's text)
+            let gives_way = |g: Grip| is_line(&it) && matches!(g, Grip::NewBend(_) | Grip::Middle) && (clicks >= 2 || on_label(&it));
+            if let Some((grip, _)) = d.grips_of(&it).into_iter().find(|(g, q)| dist(*q, p) <= reach && !gives_way(*g)) {
                 if clicks >= 2 && d.remove_bend(it.id, grip) {
                     self.drag = Drag::Idle;
                 } else {
@@ -127,13 +137,24 @@ impl Gesture {
                 return;
             }
         }
-        // a double click types into a rectangle (after the selected item's grips; a text or marker inside keeps its own)
+        // a double click types into a line or a rectangle (after the selected item's grips; a text or marker inside keeps its own)
         if clicks >= 2
-            && (d.tool == Tool::Select || drawing_boxes)
-            && let Some(id) = d.box_at(p)
+            && (d.tool == Tool::Select || drawing_boxes || drawing_lines)
+            && let Some(id) = d.type_target(p)
         {
             d.edit_text(id);
             self.drag = Drag::Idle;
+            return;
+        }
+        // a line's text is dragged along its line: the selected line's under its own tools, any line's under Select
+        let chosen = d.selected.and_then(|id| d.item(id)).filter(|i| (d.tool == Tool::Select || drawing_lines) && on_label(i));
+        let hit = || d.top_hit(p).and_then(|id| d.item(id)).filter(|i| d.tool == Tool::Select && on_label(i));
+        if let Some(orig) = chosen.or_else(hit).cloned()
+            && let Kind::Arrow(s) | Kind::Line(s) = &orig.kind
+        {
+            let (at, press) = (s.place_label(orig.width).along, s.nearest_along(p));
+            d.selected = Some(orig.id);
+            self.drag = Drag::Label { id: orig.id, from: p, orig, at, press, pushed: false };
             return;
         }
         if drawing_lines || drawing_boxes {
@@ -243,6 +264,21 @@ impl Gesture {
         let unit = d.reach_unit();
         match self.drag.clone() {
             Drag::Idle | Drag::Pick | Drag::Lift { .. } => {}
+            Drag::Label { id, from, orig, at, press, pushed } => {
+                if !pushed && dist(p, from) < CLICK_PX * unit {
+                    return;
+                }
+                if !pushed {
+                    d.push_undo();
+                    self.drag = Drag::Label { id, from, orig: orig.clone(), at, press, pushed: true };
+                }
+                let (Kind::Arrow(s) | Kind::Line(s)) = &orig.kind else { return };
+                let long = s.place_label(orig.width).length;
+                let now = (at + s.nearest_along(p) - press).clamp(0.0, long);
+                // (the middle catches it)
+                let place = if (now - long / 2.0).abs() <= CATCH_PX * unit { Place::Centre } else { Place::At(now / long.max(1.0)) };
+                d.move_label(id, place);
+            }
             Drag::Width { id, from, pushed } => {
                 if !pushed && dist(p, from) < CLICK_PX * unit {
                     return;
@@ -408,7 +444,7 @@ impl Gesture {
                 if pushed { Done::Changed } else { Done::Nothing }
             }
             Drag::Select { .. } => Done::Nothing,
-            Drag::Width { pushed, .. } | Drag::GripItem { pushed, .. } | Drag::ResizeSel { pushed, .. } | Drag::MoveSel { pushed, .. } => {
+            Drag::Label { pushed, .. } | Drag::Width { pushed, .. } | Drag::GripItem { pushed, .. } | Drag::ResizeSel { pushed, .. } | Drag::MoveSel { pushed, .. } => {
                 if pushed { Done::Changed } else { Done::Nothing }
             }
         }
@@ -1298,5 +1334,131 @@ mod tests {
         d.type_text("Here");
         d.finish_edit();
         assert_eq!(box_of(&d, 0).text, "Here");
+    }
+
+    // ---- texts on lines
+
+    /// A line from (150, 200) to (310, 200) in a `doc`, drawn with `tool` and left selected.
+    fn level_line(g: &mut Gesture, d: &mut Doc, tool: Tool) -> u32 {
+        d.tool = tool;
+        drag(g, d, (150.0, 200.0), (310.0, 200.0), false);
+        d.selected.unwrap()
+    }
+
+    fn shape_of(d: &Doc, id: u32) -> Shape {
+        let (Kind::Arrow(s) | Kind::Line(s)) = &d.item(id).unwrap().kind else { panic!() };
+        s.clone()
+    }
+
+    fn name(g: &mut Gesture, d: &mut Doc, at: PtF, text: &str) {
+        double(g, d, at);
+        d.type_text(text);
+        d.finish_edit();
+    }
+
+    #[test]
+    fn a_double_click_on_a_line_types_with_the_select_arrow_and_line_tools() {
+        for (drawn_with, tool) in [(Tool::Arrow, Tool::Select), (Tool::Arrow, Tool::Arrow), (Tool::Line, Tool::Line)] {
+            let (mut g, mut d) = (Gesture::default(), doc());
+            let id = level_line(&mut g, &mut d, drawn_with);
+            d.tool = tool;
+            d.selected = (tool != Tool::Arrow).then_some(id);
+            // (on the middle, where the handle that bends it stands)
+            double(&mut g, &mut d, (230.0, 200.0));
+            assert_eq!((d.editing(), d.items.len()), (Some(id), 1), "{tool:?}");
+            d.type_text("hi");
+            d.finish_edit();
+            assert_eq!((shape_of(&d, id).label.text.as_str(), shape_of(&d, id).bends.len()), ("hi", 0));
+            // and on its text
+            let at = shape_of(&d, id).place_label(d.item(id).unwrap().width).centre;
+            double(&mut g, &mut d, at);
+            assert_eq!((d.editing(), d.items.len()), (Some(id), 1), "{tool:?} on the text");
+        }
+    }
+
+    #[test]
+    fn a_double_click_on_a_bend_point_still_removes_it_and_types_nothing() {
+        let (mut g, mut d) = (Gesture::default(), doc());
+        let id = level_line(&mut g, &mut d, Tool::Line);
+        drag(&mut g, &mut d, (230.0, 200.0), (230.0, 250.0), false);
+        name(&mut g, &mut d, (170.0, 215.0), "x");
+        assert_eq!(shape_of(&d, id).bends.len(), 1);
+        d.selected = Some(id);
+        double(&mut g, &mut d, (230.0, 250.0));
+        assert_eq!((shape_of(&d, id).bends.len(), d.editing()), (0, None));
+    }
+
+    #[test]
+    fn a_text_is_dragged_along_its_line_as_one_step_catching_at_the_middle() {
+        let (mut g, mut d) = (Gesture::default(), doc());
+        let id = level_line(&mut g, &mut d, Tool::Line);
+        name(&mut g, &mut d, (230.0, 200.0), "go");
+        let (depth, ends) = (d.undo_depth(), (shape_of(&d, id).a, shape_of(&d, id).b));
+        let at = shape_of(&d, id).place_label(4.0).centre;
+        // (grabbed beside its middle: it does not jump to the pointer)
+        drag(&mut g, &mut d, (at.0 + 3.0, at.1), (at.0 - 37.0, at.1 + 30.0), false);
+        let s = shape_of(&d, id);
+        assert_eq!((s.a, s.b, s.bends.len(), d.undo_depth()), (ends.0, ends.1, 0, depth + 1));
+        assert!((s.place_label(4.0).centre.0 - 190.0).abs() < 1.0, "{:?}", s.label.look.place);
+        let at = s.place_label(4.0).centre;
+        drag(&mut g, &mut d, at, (at.0 + 44.0, at.1), false);
+        assert_eq!(shape_of(&d, id).label.look.place, Place::Centre);
+        assert!(d.undo() && d.undo());
+        assert_eq!(shape_of(&d, id).label.look.place, Place::Centre);
+    }
+
+    #[test]
+    fn a_text_on_the_middle_is_dragged_and_not_the_line_bent_and_the_ends_still_win() {
+        let (mut g, mut d) = (Gesture::default(), doc());
+        let id = level_line(&mut g, &mut d, Tool::Line);
+        name(&mut g, &mut d, (230.0, 200.0), "go");
+        d.tool = Tool::Select;
+        d.choose_label(crate::annot::line::LabelChoice::Side(crate::annot::line::Side::On));
+        drag(&mut g, &mut d, (230.0, 200.0), (190.0, 200.0), false);
+        assert!(shape_of(&d, id).bends.is_empty());
+        assert!(matches!(shape_of(&d, id).label.look.place, Place::At(_)));
+        // the end of the line, with the text right beside it
+        drag(&mut g, &mut d, (310.0, 200.0), (310.0, 260.0), false);
+        assert_eq!(shape_of(&d, id).b, (310.0, 260.0));
+    }
+
+    #[test]
+    fn a_turned_text_is_dragged_along_its_slanted_line() {
+        let (mut g, mut d) = (Gesture::default(), doc());
+        d.tool = Tool::Line;
+        drag(&mut g, &mut d, (150., 150.), (350., 250.), false);
+        let id = d.selected.unwrap();
+        name(&mut g, &mut d, (250., 200.), "slanted text");
+        d.choose_label(crate::annot::line::LabelChoice::Turn(true));
+        let at = shape_of(&d, id).place_label(4.0);
+        // (pressed on a letter near its end, which only the turned box holds)
+        let press = crate::annot::boxed::turn((at.centre.0 + at.w / 2.0 - 2.0, at.centre.1), at.centre, at.angle);
+        drag(&mut g, &mut d, press, (press.0 - 40., press.1 - 20.), false);
+        let s = shape_of(&d, id);
+        assert!((s.place_label(4.0).along - (at.along - 44.72)).abs() < 1.0, "{:?}", s.label.look.place);
+        assert_eq!((s.a, s.b, s.bends.len()), ((150., 150.), (350., 250.), 0));
+    }
+
+    #[test]
+    fn an_end_and_a_bend_point_win_over_a_text_that_lies_under_them_too() {
+        let (mut g, mut d) = (Gesture::default(), doc());
+        d.tool = Tool::Line;
+        drag(&mut g, &mut d, (200., 200.), (260., 200.), false);
+        let id = d.selected.unwrap();
+        name(&mut g, &mut d, (230., 200.), "a long name");
+        // (just within the handle's reach, and on the text)
+        let press = (260., 193.1);
+        assert!(shape_of(&d, id).text_at(press, 4.0, 2.0));
+        drag(&mut g, &mut d, press, (press.0 + 40., press.1), false);
+        assert_eq!((shape_of(&d, id).b, shape_of(&d, id).label.look.place), ((300., 193.1), Place::Centre));
+        // a bend point, with the text right above it
+        drag(&mut g, &mut d, (250., 196.55), (250., 240.), false);
+        let bend = shape_of(&d, id).bends[0];
+        let at = shape_of(&d, id).place_label(4.0).centre;
+        d.move_label(id, Place::At(0.5));
+        let press = (bend.0, bend.1 - 6.9);
+        drag(&mut g, &mut d, press, (press.0, press.1 + 30.), false);
+        assert_ne!(shape_of(&d, id).bends[0], bend, "{at:?}");
+        assert_eq!(shape_of(&d, id).label.look.place, Place::At(0.5));
     }
 }

@@ -12,7 +12,7 @@ use super::State;
 use super::annotate::{Options, box_choice_picture, hsla_of, look_picture, shape_icon};
 use super::bar::{self, Colors, PopupGlass};
 use crate::annot::boxed::{BoxChoice, BoxLook};
-use crate::annot::line::{Choice, Look};
+use crate::annot::line::{Choice, Look, LabelChoice};
 use crate::annot::model::{CensorMode, Color, Layer, STANDARD, Tool};
 use crate::annot::shapes::Entry;
 use crate::text;
@@ -31,6 +31,10 @@ pub enum BarAction {
     /// Opens or closes the line options (drawn by the overlay, beside the bar).
     LineOptions,
     Line(Choice),
+    /// A choice of the strip at a line's text (drawn by the overlay).
+    Label(LabelChoice),
+    /// Opens or closes the strip's card of font and size.
+    LabelCard,
     /// The Shapes tool's button: picks the tool, and opens or closes the picker.
     Picker,
     /// A shape was chosen in the picker.

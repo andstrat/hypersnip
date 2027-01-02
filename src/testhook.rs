@@ -18,6 +18,8 @@
 //! `opacity=N`, `ground=none|R,G,B` (the background colour), `layer=back|backward|forward|front`,
 //! `picker` (the Shapes tool's button), `shape=ID` (a shape chosen in the picker, by its id in `shapes.rs`), `tip=X,Y` (drags the
 //! selected call-out's tip there), `angle=DEGREES` (drags the selected rectangle's rotation handle there),
+//! `side=above|on|below`, `place=left|centre|right`, `turn=on|off` (the strip at the selected line's text, whose `font=` and
+//! `text_size=` are the ones below), `text_card` (its button of font and size),
 //! `halign=left|centre|right`, `valign=top|middle|bottom`, `text_size=s|m|l|xl`, `font=normal|hand|code|serif` (the rectangle's
 //! text), `double=X,Y` (a double click), `width=X` (drags the selected text's width grip to X). Pixel coordinates are the virtual screen's.
 //! Steps are separated by `;`; one runs every 1.2 seconds (`HYPERSNIP_TEST_STEP_MS` changes it).
@@ -30,13 +32,13 @@ use std::time::Duration;
 use crate::annot::boxed::{BoxChoice, Pattern, TextSize};
 use crate::annot::text_layout::{Align, TextFont};
 use crate::annot::input::{Command, Move};
-use crate::annot::line::{Choice, Dash, End, Route};
+use crate::annot::line::{Choice, Dash, End, LabelChoice, Place, Route, Side};
 use crate::annot::markup::{Button, LineKind, Mark};
 use crate::annot::model::{CensorMode, Color, Layer, Tool};
 use crate::annot::shapes::{Entry, entry_named};
 use crate::rect::Rect;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Point(i32, i32),
     Tab,
@@ -77,6 +79,10 @@ pub enum Step {
     /// The selected call-out's tip is dragged here.
     Tip((i32, i32)),
     Box(BoxChoice),
+    /// A choice of the strip at a line's text.
+    Label(LabelChoice),
+    /// The strip's button of font and size.
+    TextCard,
     Layer(Layer),
     /// The selected rectangle is turned to this many degrees.
     Angle(i32),
@@ -192,6 +198,20 @@ fn box_choice_named(what: &str, n: &str) -> Option<BoxChoice> {
     }
 }
 
+fn label_choice_named(what: &str, n: &str) -> Option<LabelChoice> {
+    Some(match (what, n) {
+        ("side", "above") => LabelChoice::Side(Side::Above),
+        ("side", "on") => LabelChoice::Side(Side::On),
+        ("side", "below") => LabelChoice::Side(Side::Below),
+        ("place", "left") => LabelChoice::Place(Place::Left),
+        ("place", "centre") => LabelChoice::Place(Place::Centre),
+        ("place", "right") => LabelChoice::Place(Place::Right),
+        ("turn", "on") => LabelChoice::Turn(true),
+        ("turn", "off") => LabelChoice::Turn(false),
+        _ => return None,
+    })
+}
+
 fn layer_named(n: &str) -> Option<Layer> {
     Some(match n {
         "back" => Layer::Back,
@@ -292,6 +312,8 @@ pub fn parse(text: &str) -> Vec<Step> {
                 ("background", _) => Some(Step::Background),
                 ("press", [x, y]) => Some(Step::Press((*x, *y))),
                 ("line_options", _) => Some(Step::LineOptions),
+                ("side" | "place" | "turn", _) => label_choice_named(name, arg.trim()).map(Step::Label),
+                ("text_card", _) => Some(Step::TextCard),
                 ("route" | "dash" | "start" | "end", _) => line_choice_named(name, arg.trim()).map(Step::Line),
                 ("state", _) => Some(Step::State),
                 ("box_options", _) => Some(Step::BoxOptions),
@@ -347,6 +369,14 @@ mod tests {
                 Step::Box(BoxChoice::Ground(None)),
                 Step::Tip((4, 5)),
             ]
+        );
+    }
+
+    #[test]
+    fn the_steps_of_a_lines_text_are_read() {
+        assert_eq!(
+            parse("side=on;place=right;turn=on;text_card;side=nope"),
+            vec![Step::Label(LabelChoice::Side(Side::On)), Step::Label(LabelChoice::Place(Place::Right)), Step::Label(LabelChoice::Turn(true)), Step::TextCard]
         );
     }
 

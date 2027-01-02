@@ -2,7 +2,11 @@
 //! pixels. The screen, the file, the hit test, the background fills and the small pictures of the line options all read it from here,
 //! so that they cannot disagree.
 
-use super::model::{Grip, PtF, Tool, arrow_shape, dist_to_segment};
+use std::sync::Arc;
+
+use super::boxed::{TextSize, turn};
+use super::model::{FRect, Grip, LINE_HEIGHT, PtF, Tool, arrow_shape, dist_to_segment};
+use super::text_layout::{Layout, TextFont};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Route {
@@ -108,6 +112,135 @@ impl Look {
     }
 }
 
+/// Which side of its line a text stands on. Where the line is steeper than 45 degrees, above is left of it and below right of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Side {
+    #[default]
+    Above,
+    On,
+    Below,
+}
+
+/// Where along its line a text stands. Left and right are kept as such, so that they stay at their end when the line changes.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Place {
+    Left,
+    #[default]
+    Centre,
+    Right,
+    /// A share of the way from the start, where a drag put it.
+    At(f32),
+}
+
+/// What can be chosen about a line's text.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct LabelLook {
+    pub font: TextFont,
+    pub size: TextSize,
+    pub side: Side,
+    pub place: Place,
+    /// Turned with the line, never upside down.
+    pub turn: bool,
+}
+
+/// One choice of the strip at a line's text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LabelChoice {
+    Side(Side),
+    Place(Place),
+    Turn(bool),
+    Font(TextFont),
+    Size(TextSize),
+}
+
+impl LabelLook {
+    pub fn with(self, choice: LabelChoice) -> LabelLook {
+        match choice {
+            LabelChoice::Side(side) => LabelLook { side, ..self },
+            LabelChoice::Place(place) => LabelLook { place, ..self },
+            LabelChoice::Turn(turn) => LabelLook { turn, ..self },
+            LabelChoice::Font(font) => LabelLook { font, ..self },
+            LabelChoice::Size(size) => LabelLook { size, ..self },
+        }
+    }
+
+    pub fn has(self, choice: LabelChoice) -> bool {
+        self.with(choice) == self
+    }
+}
+
+/// A line's text. Every line has one; an empty one is no text.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Label {
+    pub text: String,
+    /// Made with markdown.
+    pub md: bool,
+    pub look: LabelLook,
+    /// The letters' size, picture pixels. The line's own width does not change it.
+    pub em: f32,
+    /// Derived from the others (see `Item::relayout`): its rows, and its size.
+    pub layout: Arc<Layout>,
+}
+
+impl Label {
+    pub fn has_text(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
+
+    /// The width of the contrasting edge around the letters.
+    pub fn edge(&self) -> f32 {
+        (self.em / 8.0).round().max(1.0)
+    }
+
+    /// The room between the letters and the ends of the gap, or an end of the line.
+    fn pad(&self) -> f32 {
+        self.em * 0.3
+    }
+}
+
+/// Where a line's text stands: everything that paints, picks, cuts or drags it reads this one answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    pub centre: PtF,
+    /// Radians.
+    pub angle: f32,
+    /// The letters' box, upright.
+    pub w: f32,
+    pub h: f32,
+    /// The side in effect: a text without room on the line stands above it.
+    pub side: Side,
+    /// The line is steeper than 45 degrees here.
+    pub steep: bool,
+    /// How far along the course it stands, and how long that is.
+    pub along: f32,
+    pub length: f32,
+}
+
+impl Placed {
+    /// The top-left of the upright box, on whole pixels as the letters are drawn.
+    pub fn origin(&self) -> PtF {
+        ((self.centre.0 - self.w / 2.0).round(), (self.centre.1 - self.h / 2.0).round())
+    }
+
+    /// A point of the picture, as the upright box sees it.
+    pub fn to_local(self, p: PtF) -> PtF {
+        turn(p, self.centre, -self.angle)
+    }
+
+    /// Whether `p` is on the box grown by `grow`.
+    pub fn contains(&self, p: PtF, grow: f32) -> bool {
+        let q = self.to_local(p);
+        (q.0 - self.centre.0).abs() <= self.w / 2.0 + grow && (q.1 - self.centre.1).abs() <= self.h / 2.0 + grow
+    }
+
+    /// The upright rectangle around the turned box grown by `grow`.
+    pub fn around(&self, grow: f32) -> FRect {
+        let (x, y) = (self.w / 2.0 + grow, self.h / 2.0 + grow);
+        let corners = [(-x, -y), (x, -y), (x, y), (-x, y)].map(|(dx, dy)| turn((self.centre.0 + dx, self.centre.1 + dy), self.centre, self.angle));
+        corners.into_iter().fold(FRect::from_pts(corners[0], corners[0]), |r, p| r.union(&FRect::from_pts(p, p)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     pub a: PtF,
@@ -116,6 +249,7 @@ pub struct Shape {
     /// the day the route is changed back.
     pub bends: Vec<PtF>,
     pub look: Look,
+    pub label: Label,
 }
 
 /// Parts shorter than this (times the unit) get no handle to bend them.
@@ -135,12 +269,13 @@ fn mix(a: PtF, b: PtF, t: f32) -> PtF {
 
 impl Shape {
     pub fn new(a: PtF, b: PtF, look: Look) -> Shape {
-        Shape { a, b, bends: Vec::new(), look }
+        // (as at 100 %, as a rectangle's: the document sets the size for its screen)
+        Shape { a, b, bends: Vec::new(), look, label: Label { em: TextSize::M.em(1.0), ..Label::default() } }
     }
 
     pub fn translate(&self, d: PtF) -> Shape {
         let mv = |p: PtF| (p.0 + d.0, p.1 + d.1);
-        Shape { a: mv(self.a), b: mv(self.b), bends: self.bends.iter().map(|p| mv(*p)).collect(), look: self.look }
+        Shape { a: mv(self.a), b: mv(self.b), bends: self.bends.iter().map(|p| mv(*p)).collect(), look: self.look, label: self.label.clone() }
     }
 
     /// Whether an elbow leaves and arrives horizontally: its middle segment is then the vertical one.
@@ -228,10 +363,123 @@ impl Shape {
         s
     }
 
-    /// Whether `p` is on the line or one of its ends, within `tol`.
+    /// Whether `p` is on the line, one of its ends or its text, within `tol`.
     pub fn hit(&self, p: PtF, width: f32, tol: f32) -> bool {
         let reach = width / 2.0 + tol;
-        self.course().windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach) || drawn(self, width).heads.iter().any(|h| h.near(p, reach))
+        self.course().windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach)
+            || drawn(self, width).heads.iter().any(|h| h.near(p, reach))
+            || self.text_at(p, width, tol)
+    }
+
+    /// Whether `p` is on the text, within `tol`.
+    pub fn text_at(&self, p: PtF, width: f32, tol: f32) -> bool {
+        self.label.has_text() && self.place_label(width).contains(p, tol)
+    }
+
+    /// The share of the course nearest to `p`, as a distance from its start.
+    pub fn nearest_along(&self, p: PtF) -> f32 {
+        let course = self.course();
+        let mut best = (f32::MAX, 0.0);
+        let mut sum = 0.0;
+        for w in course.windows(2) {
+            let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+            let long = dx.hypot(dy);
+            let t = if long <= 0.0 { 0.0 } else { (((p.0 - w[0].0) * dx + (p.1 - w[0].1) * dy) / (long * long)).clamp(0.0, 1.0) };
+            let d = dist(p, mix(w[0], w[1], t));
+            if d < best.0 {
+                best = (d, sum + long * t);
+            }
+            sum += long;
+        }
+        best.1
+    }
+
+    /// Where the text stands, for a stroke of `width`. An empty one has a place too, for the caret of the first letter.
+    pub fn place_label(&self, width: f32) -> Placed {
+        let label = &self.label;
+        let course = self.course();
+        let ruler = Ruler::new(&course);
+        let long = ruler.length();
+        let (w, h) = (label.layout.width.max(2.0), label.layout.height.max(label.em * LINE_HEIGHT));
+        let turned = label.look.turn;
+        // (the direction of the course at `d`, from a pixel before it to a pixel after)
+        let toward = |d: f32| {
+            let (p, q) = (ruler.along((d - 1.0).max(0.0)), ruler.along((d + 1.0).min(long)));
+            let n = dist(p, q);
+            if n <= SAME { (1.0, 0.0) } else { ((q.0 - p.0) / n, (q.1 - p.1) / n) }
+        };
+        // how much of the course the box takes up
+        let span = |u: PtF| if turned { w } else { u.0.abs() * w + u.1.abs() * h };
+        let (start, end) = end_lengths(self.look, width, long);
+        let pad = label.pad();
+        let mut d = match label.look.place {
+            Place::Centre => long / 2.0,
+            Place::At(share) => share.clamp(0.0, 1.0) * long,
+            side => {
+                let across = self.across();
+                let left_is_start = if across { self.a.0 <= self.b.0 } else { self.a.1 >= self.b.1 };
+                let from_start = (side == Place::Left) == left_is_start;
+                let head = if from_start { start } else { end };
+                let near = (head + label.em).min(long / 2.0);
+                let inset = head + pad + span(toward(if from_start { near } else { long - near })) / 2.0;
+                if 2.0 * inset > long {
+                    long / 2.0
+                } else if from_start {
+                    inset
+                } else {
+                    long - inset
+                }
+            }
+        };
+        let mut side = label.look.side;
+        if side == Side::On {
+            let half = span(toward(d)) / 2.0 + pad;
+            let (from, to) = (start + half, long - end - half);
+            if from <= to {
+                d = d.clamp(from, to);
+            } else {
+                side = Side::Above;
+            }
+        }
+        let u = toward(d);
+        let q = ruler.along(d);
+        let mut angle = if turned { u.1.atan2(u.0) } else { 0.0 };
+        // (never upside down; a vertical part reads from bottom to top)
+        let quarter = std::f32::consts::FRAC_PI_2;
+        if angle >= quarter - 1e-3 {
+            angle -= std::f32::consts::PI;
+        } else if angle < -quarter - 1e-3 {
+            angle += std::f32::consts::PI;
+        }
+        let steep = u.1.abs() > u.0.abs() + 1e-3;
+        // the normal that points up, or left on a steep line: above
+        let mut n = (-u.1, u.0);
+        if (steep && n.0 > 0.0) || (!steep && n.1 > 0.0) {
+            n = (-n.0, -n.1);
+        }
+        let sign = match side {
+            Side::Above => 1.0,
+            Side::On => 0.0,
+            Side::Below => -1.0,
+        };
+        let centre = if sign == 0.0 {
+            q
+        } else {
+            let half = if turned { h / 2.0 } else { (n.0.abs() * w + n.1.abs() * h) / 2.0 };
+            let off = half + width / 2.0 + label.edge() + label.em * 0.15;
+            let at = |off: f32| (q.0 + n.0 * off * sign, q.1 + n.1 * off * sign);
+            // (a bend or a curve may run into the text: it then stands further out, as far as that frees it)
+            let grow = width / 2.0 + 1.0;
+            let (x, y) = (w / 2.0 + grow, h / 2.0 + grow);
+            let reach = w + h;
+            let near: Vec<(PtF, PtF)> = course.windows(2).zip(ruler.at.windows(2)).filter(|(_, s)| s[1] >= d - reach && s[0] <= d + reach).map(|(p, _)| (p[0], p[1])).collect();
+            let free = |off: f32| near.iter().all(|&(a, b)| share_inside(a, b, at(off), angle, (x, y)).is_none());
+            // (a sharp fold that no distance frees keeps the text by the line)
+            let steps = (reach / 2.0).ceil() as usize;
+            let off = (0..=steps).map(|k| off + k as f32 * 2.0).find(|o| free(*o)).unwrap_or(off);
+            (q.0 + n.0 * off * sign, q.1 + n.1 * off * sign)
+        };
+        Placed { centre, angle, w, h, side, steep, along: d, length: long }
     }
 }
 
@@ -368,6 +616,8 @@ pub enum Pieces {
     Dashes(Vec<Vec<PtF>>),
     /// Discs as wide as the line.
     Dots(Vec<PtF>),
+    /// A solid shaft with a gap for its text: these parts, with round ends and corners.
+    Cut(Vec<Vec<PtF>>),
 }
 
 /// What is painted of a line.
@@ -379,8 +629,105 @@ pub struct Drawn {
     pub heads: Vec<Head>,
 }
 
-/// The line as it is painted with a stroke of `width`.
+/// The line as it is painted with a stroke of `width`, with a gap where its text stands on it.
 pub fn drawn(s: &Shape, width: f32) -> Drawn {
+    let mut d = drawn_whole(s, width);
+    if s.label.has_text() && s.label.look.side == Side::On {
+        let at = s.place_label(width);
+        if at.side == Side::On {
+            d.pieces = cut(&d, &at, (s.label.pad(), s.label.edge()), width);
+        }
+    }
+    d
+}
+
+/// The stroke without what lies in the text's box. The shaft stays whole: fills and picking read it. The ends are not cut.
+fn cut(d: &Drawn, at: &Placed, (pad, edge): (f32, f32), width: f32) -> Pieces {
+    // (a round end or a dot reaches half a width further, and a flat end's corner may too)
+    let (x, y) = (at.w / 2.0 + pad + width / 2.0, at.h / 2.0 + edge + width / 2.0);
+    let local = |p: PtF| {
+        let q = at.to_local(p);
+        (q.0 - at.centre.0, q.1 - at.centre.1)
+    };
+    let inside = |a: PtF, b: PtF| share_inside(a, b, at.centre, at.angle, (x, y));
+    let clip = |line: &[PtF], out: &mut Vec<Vec<PtF>>| {
+        let mut part: Vec<PtF> = Vec::new();
+        for w in line.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if part.is_empty() {
+                part.push(a);
+            }
+            match inside(a, b) {
+                None => part.push(b),
+                Some((from, to)) => {
+                    if from > 0.0 {
+                        part.push(mix(a, b, from));
+                        out.push(std::mem::take(&mut part));
+                    } else {
+                        part.clear();
+                    }
+                    if to < 1.0 {
+                        part = vec![mix(a, b, to), b];
+                    }
+                }
+            }
+        }
+        if part.len() > 1 {
+            out.push(part);
+        }
+    };
+    let mut out = Vec::new();
+    match &d.pieces {
+        Pieces::Solid => {
+            clip(&d.shaft, &mut out);
+            Pieces::Cut(out)
+        }
+        Pieces::Dashes(v) => {
+            v.iter().for_each(|dash| clip(dash, &mut out));
+            Pieces::Dashes(out)
+        }
+        Pieces::Dots(v) => Pieces::Dots(v.iter().copied().filter(|p| {
+            let q = local(*p);
+            q.0.abs() >= x || q.1.abs() >= y
+        }).collect()),
+        Pieces::Cut(v) => Pieces::Cut(v.clone()),
+    }
+}
+
+/// The shares of the way from `a` to `b` between which it lies in the box of half sizes `x` and `y` around `centre`, turned by
+/// `angle`.
+fn share_inside(a: PtF, b: PtF, centre: PtF, angle: f32, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+    let local = |p: PtF| {
+        let q = turn(p, centre, -angle);
+        (q.0 - centre.0, q.1 - centre.1)
+    };
+    let (a, b) = (local(a), local(b));
+    let (mut from, mut to) = (0.0f32, 1.0f32);
+    for (p, q, half) in [(a.0, b.0, x), (a.1, b.1, y)] {
+        let d = q - p;
+        if d.abs() < 1e-6 {
+            if p.abs() >= half {
+                return None;
+            }
+        } else {
+            let (s, t) = ((-half - p) / d, (half - p) / d);
+            from = from.max(s.min(t));
+            to = to.min(s.max(t));
+        }
+    }
+    (from < to).then_some((from, to))
+}
+
+/// How much of a course of length `long` the two ends take, for a stroke of `width`.
+fn end_lengths(look: Look, width: f32, long: f32) -> (f32, f32) {
+    let head = width * 3.4 + 8.0;
+    // (as `drawn_sized` shrinks them on a short line)
+    let wanted = (look.start.length() + look.end.length()) * head;
+    let head = if wanted > long * 0.75 { head * long * 0.75 / wanted } else { head };
+    (look.start.length() * head, look.end.length() * head)
+}
+
+fn drawn_whole(s: &Shape, width: f32) -> Drawn {
     // The plain arrow, as it always was: its pixels in the file must not change, and the general way rounds differently.
     if s.bends.is_empty() && s.look == Look::of(Tool::Arrow) {
         let h = arrow_shape(s.a, s.b, width);
@@ -389,7 +736,7 @@ pub fn drawn(s: &Shape, width: f32) -> Drawn {
     drawn_sized(s, width, width * 3.4 + 8.0, 1.0)
 }
 
-/// [`drawn`] with ends of another size (`head`: the filled arrow's length) and a pattern `pattern` times as long, for small pictures.
+/// [`drawn`] (without a text) with ends of another size (`head`: the filled arrow's length) and a pattern `pattern` times as long, for small pictures.
 pub fn drawn_sized(s: &Shape, width: f32, head: f32, pattern: f32) -> Drawn {
     let course = s.course();
     let long = length(&course);
@@ -494,6 +841,151 @@ pub(super) fn pieces(shaft: &[PtF], dash: Dash, width: f32, pattern: f32) -> Pie
 mod tests {
     use super::*;
     use crate::annot::model::STROKES;
+
+    use super::super::text_layout::Row;
+
+    /// A text 60 wide and 20 high, as a layout would give it.
+    fn named(mut s: Shape, side: Side, place: Place, turned: bool) -> Shape {
+        let layout = Arc::new(Layout { width: 60.0, height: 20.0, rows: Vec::<Row>::new() });
+        s.label = Label { text: "order".into(), md: false, look: LabelLook { side, place, turn: turned, ..LabelLook::default() }, em: 16.0, layout };
+        s
+    }
+
+    fn straight(a: PtF, b: PtF) -> Shape {
+        shape(a, b, &[], Route::Straight)
+    }
+
+    #[test]
+    fn a_text_stands_wholly_beside_a_level_line_above_and_below_and_on_it() {
+        let s = straight((0., 100.), (300., 100.));
+        let above = named(s.clone(), Side::Above, Place::Centre, false).place_label(4.0);
+        assert_eq!((above.centre.0, above.angle, above.steep), (150., 0., false));
+        assert!(above.centre.1 + 10.0 < 98.0 && above.centre.1 > 70.0, "{above:?}");
+        let below = named(s.clone(), Side::Below, Place::Centre, false).place_label(4.0);
+        assert!(below.centre.1 - 10.0 > 102.0, "{below:?}");
+        let on = named(s, Side::On, Place::Centre, false).place_label(4.0);
+        assert_eq!((on.centre, on.side), ((150., 100.), Side::On));
+    }
+
+    #[test]
+    fn above_is_left_of_a_vertical_line_and_of_a_steep_one_falling_either_way() {
+        for (a, b) in [((100., 0.), (100., 300.)), ((100., 300.), (100., 0.)), ((100., 0.), (160., 300.)), ((160., 0.), (100., 300.))] {
+            let above = named(straight(a, b), Side::Above, Place::Centre, false).place_label(4.0);
+            let below = named(straight(a, b), Side::Below, Place::Centre, false).place_label(4.0);
+            let middle = (a.0 + b.0) / 2.0;
+            assert!(above.steep && above.centre.0 < middle - 30.0, "{a:?} {b:?}: {above:?}");
+            assert!(below.centre.0 > middle + 30.0, "{a:?} {b:?}: {below:?}");
+        }
+    }
+
+    #[test]
+    fn a_turned_text_is_never_upside_down_and_reads_upwards_on_a_vertical_line() {
+        let angle = |a, b| named(straight(a, b), Side::Above, Place::Centre, true).place_label(4.0).angle.to_degrees();
+        assert!((angle((0., 0.), (173.2, 100.)) - 30.0).abs() < 0.1);
+        assert!((angle((173.2, 100.), (0., 0.)) - 30.0).abs() < 0.1, "leftwards reads left to right");
+        assert!((angle((0., 0.), (0., 200.)) + 90.0).abs() < 0.1);
+        assert!((angle((0., 200.), (0., 0.)) + 90.0).abs() < 0.1);
+        assert_eq!(angle((200., 50.), (0., 50.)), 0.0);
+        // its box is clear of the line, half its height and the gap away
+        let at = named(straight((0., 0.), (173.2, 100.)), Side::Above, Place::Centre, true).place_label(4.0);
+        let away = dist_to_segment(at.centre, (0., 0.), (173.2, 100.));
+        assert!(away > 12.0 && away < 22.0, "{away}");
+        assert!(at.centre.1 < 50.0, "above");
+    }
+
+    #[test]
+    fn left_and_right_are_near_their_end_whichever_way_the_line_was_drawn() {
+        for (a, b) in [((0., 0.), (300., 0.)), ((300., 0.), (0., 0.))] {
+            let left = named(straight(a, b), Side::Above, Place::Left, false).place_label(4.0).centre.0;
+            let right = named(straight(a, b), Side::Above, Place::Right, false).place_label(4.0).centre.0;
+            assert!(left > 30.0 && left < 70.0 && right > 230.0 && right < 270.0, "{left} {right}");
+            // (inside the arrow's head)
+            let mut arrow = straight(a, b);
+            arrow.look.end = End::Arrow;
+            let near = named(arrow, Side::Above, if b.0 > a.0 { Place::Right } else { Place::Left }, false).place_label(4.0);
+            assert!((near.centre.0 - b.0).abs() >= 30.0 + 21.6, "{near:?}");
+        }
+        // mostly up and down: left is the lower end
+        let down = named(straight((0., 0.), (50., 300.)), Side::Above, Place::Left, false).place_label(4.0);
+        assert!(down.along > down.length / 2.0);
+        // (right stays next to its end when that is dragged further out)
+        let far = named(straight((0., 0.), (600., 0.)), Side::Above, Place::Right, false).place_label(4.0);
+        assert!((600.0 - far.centre.0 - (300.0 - 261.0)).abs() < 10.0, "{far:?}");
+        // a share is a share of the way
+        assert_eq!(named(straight((0., 0.), (300., 0.)), Side::Above, Place::At(0.25), false).place_label(4.0).centre.0, 75.0);
+    }
+
+    #[test]
+    fn the_side_and_place_of_elbows_and_curves_are_judged_where_the_text_is() {
+        // an elbow's middle segment is vertical: its middle is there
+        let at = named(shape((0., 0.), (300., 200.), &[], Route::Elbow), Side::Above, Place::Centre, true).place_label(4.0);
+        assert!(at.steep && at.centre.0 < 150.0 && (at.angle.to_degrees() + 90.0).abs() < 0.1, "{at:?}");
+        // a bow: level in its middle, and a wide text under it keeps clear of its curving sides
+        let bow = shape((0., 200.), (300., 200.), &[(150., 100.)], Route::Curved);
+        for side in [Side::Above, Side::Below] {
+            let s = named(bow.clone(), side, Place::Centre, false);
+            let at = s.place_label(4.0);
+            assert!(!at.steep);
+            assert!(s.course().iter().all(|p| !at.contains(*p, 2.0)), "{side:?}: {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_bend_or_a_tight_curve_never_runs_through_the_text_beside_it() {
+        // a V and an inverted V (a level line whose middle was dragged), a hump and a dip of a curve
+        for (route, bend) in [(Route::Straight, (150., 260.)), (Route::Straight, (150., 140.)), (Route::Curved, (150., 130.)), (Route::Curved, (150., 270.))] {
+            for (side, turned) in [(Side::Above, false), (Side::Below, false), (Side::Above, true), (Side::Below, true)] {
+                let s = named(shape((0., 200.), (300., 200.), &[bend], route), side, Place::Centre, turned);
+                let at = s.place_label(4.0);
+                let crosses = s.course().windows(2).any(|w| share_inside(w[0], w[1], at.centre, at.angle, (at.w / 2.0 + 2.0, at.h / 2.0 + 2.0)).is_some());
+                assert!(!crosses, "{route:?} {bend:?} {side:?} {turned}: {at:?}");
+                assert!(dist(at.centre, bend) < 90.0, "not thrown away: {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_leaves_a_gap_for_a_text_on_it_and_none_where_there_is_no_room() {
+        let mut line = straight((0., 100.), (300., 100.));
+        line.look.end = End::Arrow;
+        let s = named(line.clone(), Side::On, Place::Centre, false);
+        let Pieces::Cut(parts) = drawn(&s, 4.0).pieces else { panic!() };
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0][parts[0].len() - 1].0 < 120.0 && parts[1][0].0 > 180.0, "{parts:?}");
+        assert_eq!(drawn(&s, 4.0).heads, drawn(&line, 4.0).heads, "the ends stay whole");
+        assert_eq!(drawn(&s, 4.0).shaft, drawn(&line, 4.0).shaft);
+        for dash in [Dash::Dashed, Dash::Dotted] {
+            let mut s = s.clone();
+            s.look.dash = dash;
+            let at = s.place_label(4.0);
+            let points: Vec<PtF> = match drawn(&s, 4.0).pieces {
+                Pieces::Dashes(v) => v.concat(),
+                Pieces::Dots(v) => v,
+                other => panic!("{other:?}"),
+            };
+            assert!(points.len() > 4 && points.iter().all(|p| !at.contains(*p, 1.0)), "{dash:?}: {points:?}");
+        }
+        // dragged towards an end it stays on the line, between the ends
+        let near = named(line, Side::On, Place::At(1.0), false).place_label(4.0);
+        assert!(near.side == Side::On && near.centre.0 < 300.0 - 21.0 - 30.0, "{near:?}");
+        // too short: above, and no gap, until there is room
+        let short = named(straight((0., 100.), (60., 100.)), Side::On, Place::Centre, false);
+        assert_eq!(short.place_label(4.0).side, Side::Above);
+        assert_eq!(drawn(&short, 4.0).pieces, Pieces::Solid);
+        assert_eq!(short.label.look.side, Side::On, "the choice stays");
+        let mut longer = short;
+        longer.b = (200., 100.);
+        assert_eq!(longer.place_label(4.0).side, Side::On);
+    }
+
+    #[test]
+    fn a_turned_text_is_picked_where_it_stands() {
+        let s = named(straight((0., 0.), (173.2, 100.)), Side::Above, Place::Centre, true);
+        let at = s.place_label(4.0);
+        let along = turn((at.centre.0 + 28.0, at.centre.1), at.centre, at.angle);
+        assert!(s.hit(along, 4.0, 2.0));
+        assert!(!s.hit((at.centre.0 + 28.0, at.centre.1 - 12.0), 4.0, 2.0));
+    }
 
     fn shape(a: PtF, b: PtF, bends: &[PtF], route: Route) -> Shape {
         Shape { bends: bends.to_vec(), ..Shape::new(a, b, Look { route, ..Look::default() }) }
@@ -667,6 +1159,7 @@ mod tests {
                             let mut all = d.shaft.clone();
                             match &d.pieces {
                                 Pieces::Solid => {}
+                                Pieces::Cut(v) => all.extend(v.iter().flatten()),
                                 Pieces::Dashes(v) => all.extend(v.iter().flatten()),
                                 Pieces::Dots(v) => all.extend(v),
                             }

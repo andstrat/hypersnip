@@ -1386,6 +1386,66 @@
   "en": "Serif font"
  },
  {
+  "id": "c4a03b60",
+  "key": "Left of the line",
+  "tr": "Left of the line",
+  "en": "Left of the line"
+ },
+ {
+  "id": "052df05d",
+  "key": "Above the line",
+  "tr": "Above the line",
+  "en": "Above the line"
+ },
+ {
+  "id": "1e4efe0b",
+  "key": "On the line",
+  "tr": "On the line",
+  "en": "On the line"
+ },
+ {
+  "id": "0e04f285",
+  "key": "Right of the line",
+  "tr": "Right of the line",
+  "en": "Right of the line"
+ },
+ {
+  "id": "36303d35",
+  "key": "Below the line",
+  "tr": "Below the line",
+  "en": "Below the line"
+ },
+ {
+  "id": "fe94bcf6",
+  "key": "Along the line: left",
+  "tr": "Along the line: left",
+  "en": "Along the line: left"
+ },
+ {
+  "id": "f37e162b",
+  "key": "Along the line: right",
+  "tr": "Along the line: right",
+  "en": "Along the line: right"
+ },
+ {
+  "id": "ed641fc8",
+  "key": "Along the line: centred",
+  "tr": "Along the line: centred",
+  "en": "Along the line: centred"
+ },
+ {
+  "id": "53950514",
+  "key": "Turn with line",
+  "tr": "Turn with line",
+  "en": "Turn with line"
+ },
+ {
+  "id": "9d21446a",
+  "key": "Font and size",
+  "tr": "Font and size",
+  "en": "Font and size"
+ },
+ {
   "id": "fc996fb7",
   "key": "Filled background",
   "tr": "Filled background",

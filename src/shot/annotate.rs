@@ -26,7 +26,7 @@ use crate::annot::gdi_text::FAMILY;
 use crate::annot::text_layout::Layout;
 use crate::annot::model::{CODE_GROUND, PtF};
 use crate::annot::gesture::Gesture;
-use crate::annot::line::{self, Choice, Drawn, Head, Look, Pieces, Route, Shape};
+use crate::annot::line::{self, Choice, Drawn, Head, LabelChoice, LabelLook, Look, Place, Placed, Pieces, Route, Shape, Side};
 use crate::annot::raster;
 use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Grip, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, Tool, handle_points};
 use crate::rect::Rect;
@@ -97,6 +97,8 @@ pub enum Options {
     Box,
     /// The picker of shapes.
     Shapes,
+    /// Font and size of a line's text, beside the strip at that text.
+    Text,
 }
 
 impl Options {
@@ -107,6 +109,7 @@ impl Options {
             Options::Box => (plan::BOX_PANEL_W, plan::BOX_PANEL_H),
             // (its buttons may be smaller on a small monitor, see `plan::picker_rect`)
             Options::Shapes => plan::picker_size(plan::PICKER_BUTTON as f32),
+            Options::Text => (plan::TEXT_CARD_W, plan::TEXT_CARD_H),
         }
     }
 }
@@ -125,6 +128,23 @@ struct Ground {
     key: BoxKey,
     size: (u32, u32),
     pixels: tiny_skia::Pixmap,
+}
+
+/// What a line's text picture is made of. The line is as it lies from the picture's top-left.
+#[derive(Clone, PartialEq)]
+struct LabelKey {
+    shape: Shape,
+    color: Color,
+    width: f32,
+}
+
+/// The strip at the selected line's text: what it shows and where it and its card stand (screen pixels).
+pub struct LabelStrip {
+    pub monitor: Rect,
+    pub strip: Rect,
+    pub card: Rect,
+    pub look: LabelLook,
+    pub placed: Placed,
 }
 
 /// The session of annotating one snip.
@@ -147,6 +167,8 @@ pub struct Annot {
     pub(super) panel: Option<Options>,
     /// The pictures of the see-through rectangles, by item: made as they are drawn, so that a draft or a dragged one is never stale.
     boxes: RefCell<HashMap<u32, (BoxKey, Arc<RenderImage>)>>,
+    /// The pictures of the lines' texts, by item.
+    labels: RefCell<HashMap<u32, (LabelKey, Arc<RenderImage>)>>,
     /// Those of them that were replaced, until they are let go of with the others.
     replaced: RefCell<Vec<Arc<RenderImage>>>,
     /// The last of them without its text, so that a key typed into it draws only the letters anew.
@@ -159,7 +181,7 @@ pub struct Annot {
 
 impl Annot {
     pub fn new(sel: Rect, limit: Rect, unit: f32) -> Annot {
-        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new(), retired: Vec::new(), boxes: RefCell::default(), replaced: RefCell::default(), ground: RefCell::default(), zoom: 1.0, focus: (0.0, 0.0), zoomed_sel: sel, pan: None, bar: Rect::default(), panel: None, stepped: None, under: None }
+        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new(), retired: Vec::new(), boxes: RefCell::default(), labels: RefCell::default(), replaced: RefCell::default(), ground: RefCell::default(), zoom: 1.0, focus: (0.0, 0.0), zoomed_sel: sel, pan: None, bar: Rect::default(), panel: None, stepped: None, under: None }
     }
 
     /// The bytes of a censor's preview.
@@ -292,20 +314,51 @@ impl Annot {
             return Some((image.clone(), place));
         }
         let picture = self.box_pixels(&key, (w, h))?;
-        let (w, h) = (picture.width(), picture.height());
-        let mut data = picture.take();
-        // (the toolkit takes B G R A with the colour not multiplied by the alpha; the opacity goes into the alpha)
-        for p in data.as_chunks_mut::<4>().0 {
-            let a = u32::from(p[3]);
-            let straight = |c: u8| (u32::from(c) * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
-            let alpha = (a * u32::from(b.look.opacity) + 50) / 100;
-            *p = [straight(p[2]), straight(p[1]), straight(p[0]), alpha as u8];
-        }
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::from_raw(w, h, data)?)]));
+        let image = image_of(picture, b.look.opacity)?;
         if let Some((_, old)) = self.boxes.borrow_mut().insert(it.id, (key, image.clone())) {
             self.replaced.borrow_mut().push(old);
         }
         Some((image, place))
+    }
+
+    /// The picture of a line's text, and where it lies (picture pixels).
+    fn label_image(&self, it: &Item, s: &Shape) -> Option<(Arc<RenderImage>, FRect)> {
+        let (at, (w, h)) = raster::line_place(s, it.width);
+        let place = FRect { l: at.0 as f32, t: at.1 as f32, r: (at.0 + w as i32) as f32, b: (at.1 + h as i32) as f32 };
+        let key = LabelKey { shape: s.translate((-place.l, -place.t)), color: it.color, width: it.width };
+        if let Some((k, image)) = self.labels.borrow().get(&it.id)
+            && *k == key
+        {
+            return Some((image.clone(), place));
+        }
+        let (picture, _) = raster::line_picture(s, it.color, it.width)?;
+        let image = image_of(picture, 100)?;
+        if let Some((_, old)) = self.labels.borrow_mut().insert(it.id, (key, image.clone())) {
+            self.replaced.borrow_mut().push(old);
+        }
+        Some((image, place))
+    }
+
+    /// The strip at the selected line's text: none while typing or dragging, or with the line options open.
+    pub fn label_strip(&self, monitors: &[Monitor]) -> Option<LabelStrip> {
+        if self.gesture.active() || self.doc.editing().is_some() || !matches!(self.panel, None | Some(Options::Text)) {
+            return None;
+        }
+        let (id, look, placed) = self.doc.label_shown()?;
+        let bounds = self.doc.item(id)?.bounds();
+        let (_, t) = self.to_screen((bounds.l, bounds.t));
+        let (_, b) = self.to_screen((bounds.r, bounds.b));
+        let (x, y) = self.to_screen(placed.centre);
+        let bar_on = monitors.get(plan::notice_monitor(&self.doc.sel, monitors))?;
+        let m = monitors.iter().find(|m| m.rect.contains(x.round() as i32, y.round() as i32)).unwrap_or(bar_on);
+        // (where the bar stands: it does not follow a snip that is resized)
+        let bar = self.bar;
+        let half = (plan::TEXT_STRIP_W * plan::scale_of(m) / 2.0).round() as i32;
+        // (above the text and the line, else below both, its middle at the text's)
+        let text = Rect::new(x.round() as i32 - half, t.round() as i32, x.round() as i32 + half, b.round() as i32);
+        let strip = plan::strip_rect(&text, m, &bar, plan::TEXT_STRIP_W);
+        let card = plan::card_rect(&strip, m, &bar, Options::Text.size());
+        Some(LabelStrip { monitor: m.rect, strip, card, look, placed })
     }
 
     /// The pixels of the file for `key`, whose place is the picture's own.
@@ -348,6 +401,13 @@ impl Annot {
         if self.boxes.get_mut().is_empty() {
             *self.ground.get_mut() = None;
         }
+        self.labels.get_mut().retain(|id, (_, image)| {
+            let wanted = doc.items.iter().any(|i| i.id == *id && matches!(&i.kind, Kind::Arrow(s) | Kind::Line(s) if s.label.has_text()));
+            if !wanted {
+                replaced.push(image.clone());
+            }
+            wanted
+        });
         self.retired.append(replaced);
         std::mem::take(&mut self.retired)
     }
@@ -447,6 +507,20 @@ impl Annot {
         let buf = image::RgbaImage::from_raw(w, h, f.bgra)?;
         Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
     }
+}
+
+/// A picture of the file's as one the toolkit shows, at `opacity` percent.
+fn image_of(picture: tiny_skia::Pixmap, opacity: u8) -> Option<Arc<RenderImage>> {
+    let (w, h) = (picture.width(), picture.height());
+    let mut data = picture.take();
+    // (the toolkit takes B G R A with the colour not multiplied by the alpha; the opacity goes into the alpha)
+    for p in data.as_chunks_mut::<4>().0 {
+        let a = u32::from(p[3]);
+        let straight = |c: u8| (u32::from(c) * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
+        let alpha = (a * u32::from(opacity) + 50) / 100;
+        *p = [straight(p[2]), straight(p[1]), straight(p[0]), alpha as u8];
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::from_raw(w, h, data)?)])))
 }
 
 /// A colour of the model as the toolkit's.
@@ -593,6 +667,26 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
                     }
                 }
             }
+            Kind::Arrow(shape) | Kind::Line(shape) => {
+                run.push(Op::Item { item: it.clone(), editing: false });
+                let open = doc.editor().filter(|_| doc.editing() == Some(it.id));
+                if shape.label.has_text() || open.is_some() {
+                    flush!();
+                    if shape.label.has_text()
+                        && let Some((image, place)) = a.label_image(it, shape)
+                    {
+                        inner = inner.child(picture(&image, place));
+                    }
+                    // (the letters are in the picture: only the caret and the selection are painted over it)
+                    if open.is_some() {
+                        let at = shape.place_label(it.width);
+                        let mut words = TextPaint::new(open, v, at.origin(), shape.label.layout.clone(), it.color, None, accent);
+                        (words.turn, words.letters) = ((at.angle != 0.0).then_some((at.centre, at.angle)), false);
+                        texts.push(text_of(words));
+                        boxed = true;
+                    }
+                }
+            }
             Kind::Text { at, bg, layout, .. } => {
                 let ink = if *bg { it.color.contrast() } else { it.color };
                 let ground = bg.then(|| (it.bounds(), it.color, it.width * 0.25));
@@ -734,6 +828,55 @@ pub fn choice_picture(choice: Choice, col: Hsla) -> impl IntoElement {
 /// Everything that is chosen, as one small line. (Smaller ends and closer dashes: all of it must fit.)
 pub fn look_picture(look: Look, col: Hsla) -> impl IntoElement {
     small_line(small_shape(look, look.route != Route::Straight), 7.0, 0.5, col)
+}
+
+/// A choice of the strip at a line's text, drawn in 30 x 18: the line, and the text as a block. `steep`: the line stands upright, and
+/// above and below are left and right of it.
+pub fn label_choice_picture(choice: LabelChoice, steep: bool, col: Hsla) -> impl IntoElement {
+    let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+        let v = View { left: -f32::from(bounds.origin.x), top: -f32::from(bounds.origin.y), scale: 1.0 };
+        let stroke = |window: &mut Window, a: PtF, b: PtF| strokes(window, &v, [[a, b].as_slice()], 1.5, false, col);
+        let block = |window: &mut Window, l: f32, t: f32, w: f32, h: f32| {
+            window.paint_quad(fill(lrect(&v, FRect { l, t, r: l + w, b: t + h }), col).corner_radii(px(1.)));
+        };
+        match choice {
+            LabelChoice::Side(side) if steep => {
+                if side == Side::On {
+                    stroke(window, (15.0, 1.0), (15.0, 4.0));
+                    stroke(window, (15.0, 14.0), (15.0, 17.0));
+                    block(window, 13.3, 5.0, 3.4, 8.0);
+                } else {
+                    stroke(window, (15.0, 1.0), (15.0, 17.0));
+                    block(window, if side == Side::Above { 8.6 } else { 18.0 }, 4.0, 3.4, 10.0);
+                }
+            }
+            LabelChoice::Side(Side::On) => {
+                stroke(window, (2.0, 9.0), (8.0, 9.0));
+                stroke(window, (22.0, 9.0), (28.0, 9.0));
+                block(window, 10.0, 7.3, 10.0, 3.4);
+            }
+            LabelChoice::Side(side) => {
+                stroke(window, (2.0, 9.0), (28.0, 9.0));
+                block(window, 10.0, if side == Side::Above { 3.0 } else { 11.6 }, 10.0, 3.4);
+            }
+            LabelChoice::Place(place) => {
+                stroke(window, (2.0, 9.0), (28.0, 9.0));
+                block(window, if place == Place::Left { 2.0 } else if place == Place::Right { 18.0 } else { 10.0 }, 3.0, 10.0, 3.4);
+            }
+            LabelChoice::Turn(_) => {
+                stroke(window, (3.0, 16.0), (27.0, 4.0));
+                let angle = -0.46;
+                let corners = [(9.0, 3.5), (19.0, 3.5), (19.0, 6.9), (9.0, 6.9)].map(|p| lp(&v, crate::annot::boxed::turn(p, (14.0, 5.2), angle)));
+                let mut pb = PathBuilder::fill();
+                pb.add_polygon(&corners, true);
+                if let Ok(p) = pb.build() {
+                    window.paint_path(p, col);
+                }
+            }
+            LabelChoice::Font(_) | LabelChoice::Size(_) => {}
+        }
+    };
+    canvas(|_, _, _| (), paint).w(px(30.)).h(px(18.)).flex_shrink_0()
 }
 
 /// The handles of the snip's rectangle (drawn over everything, outside the clip) in this window.
@@ -1067,6 +1210,7 @@ fn paint_line(window: &mut Window, v: &View, d: &Drawn, width: f32, col: Hsla) {
     let closed = |points: &[PtF]| -> Vec<PtF> { points.iter().chain(points.first()).copied().collect() };
     match &d.pieces {
         Pieces::Solid => strokes(window, v, [d.shaft.as_slice()], width, true, col),
+        Pieces::Cut(parts) => strokes(window, v, parts.iter().map(Vec::as_slice), width, true, col),
         Pieces::Dashes(dashes) => strokes(window, v, dashes.iter().map(Vec::as_slice), width, false, col),
         Pieces::Dots(dots) => dots.iter().for_each(|p| dot(window, lp(v, *p), width / v.scale / 2.0, col)),
     }
@@ -1133,7 +1277,7 @@ fn paint_box(window: &mut Window, v: &View, b: &Boxed, color: Color, width: f32)
         None => {}
     }
     match b.border(width) {
-        Pieces::Solid => {
+        Pieces::Solid | Pieces::Cut(_) => {
             let (rings, lines) = b.edges();
             let mut path = PathBuilder::stroke(px(w));
             for (line, closed) in rings.iter().map(|r| (r, true)).chain(lines.iter().map(|l| (l, false))) {
@@ -1310,5 +1454,94 @@ mod tests {
         let id = censor_item(&mut a, FRect { l: 300.0, t: 300.0, r: 320.0, b: 320.0 }, CensorMode::Blur);
         a.refresh_patches(&src);
         assert!(!a.patches.contains_key(&id));
+    }
+
+    fn named_arrow(a: &mut Annot) -> u32 {
+        a.doc.tool = Tool::Arrow;
+        a.gesture.press_counted(&mut a.doc, (50.0, 200.0), false, 1);
+        a.gesture.released(&mut a.doc, (350.0, 200.0), false);
+        let id = a.doc.selected.unwrap();
+        a.doc.edit_text(id);
+        a.doc.type_text("place order");
+        a.doc.finish_edit();
+        id
+    }
+
+    #[test]
+    fn the_strip_shows_for_a_selected_named_line_only_and_escape_closes_its_card_first() {
+        let monitors = [crate::snip::geom::Monitor { rect: Rect::new(0, 0, 500, 500), scale: 1.0 }];
+        let mut a = Annot::new(Rect::new(0, 0, 400, 400), Rect::new(0, 0, 500, 500), 1.0);
+        assert!(a.label_strip(&monitors).is_none());
+        let id = named_arrow(&mut a);
+        let shown = a.label_strip(&monitors).expect("a named arrow");
+        // above the text and the line
+        assert!((shown.strip.bottom as f32) < shown.placed.centre.1 - shown.placed.h / 2.0, "{:?} {:?}", shown.strip, shown.placed);
+        // not while typing, not with the line options open, not while a drag is under way
+        a.doc.edit_text(id);
+        assert!(a.label_strip(&monitors).is_none());
+        a.doc.finish_edit();
+        a.panel = Some(super::Options::Line);
+        assert!(a.label_strip(&monitors).is_none());
+        a.panel = None;
+        let at = shown.placed.centre;
+        a.gesture.press_counted(&mut a.doc, at, false, 1);
+        assert!(a.label_strip(&monitors).is_none());
+        a.gesture.released(&mut a.doc, at, false);
+        // the card first, then the selection
+        a.panel = Some(super::Options::Text);
+        assert!(a.escape() && a.panel.is_none() && a.doc.selected == Some(id));
+        assert!(a.escape() && a.doc.selected.is_none());
+        assert!(a.label_strip(&monitors).is_none());
+    }
+
+    #[test]
+    fn the_picture_of_a_lines_text_is_kept_until_something_of_it_changes() {
+        let mut a = Annot::new(Rect::new(0, 0, 400, 400), Rect::new(0, 0, 500, 500), 1.0);
+        let id = named_arrow(&mut a);
+        let image = |a: &Annot| {
+            let it = a.doc.item(id).unwrap();
+            let Kind::Arrow(s) = &it.kind else { panic!() };
+            a.label_image(it, s).unwrap()
+        };
+        let (first, at) = image(&a);
+        assert!(Arc::ptr_eq(&first, &image(&a).0));
+        a.doc.nudge((10.0, 0.0));
+        let (moved, now) = image(&a);
+        assert!(Arc::ptr_eq(&first, &moved) && now.l == at.l + 10.0, "moved by whole pixels: the same picture elsewhere");
+        a.doc.choose_label(crate::annot::line::LabelChoice::Side(crate::annot::line::Side::Below));
+        assert!(image(&a).1.t > at.t);
+        a.doc.set_color(Color(0, 0, 255));
+        assert!(!Arc::ptr_eq(&first, &image(&a).0));
+        assert_eq!(a.take_retired().len(), 2, "those replaced are let go of");
+    }
+
+    #[test]
+    fn the_strip_keeps_clear_of_the_bar_where_it_stands_after_the_snip_changed() {
+        let monitors = [crate::snip::geom::Monitor { rect: Rect::new(0, 0, 800, 600), scale: 1.0 }];
+        let mut a = Annot::new(Rect::new(0, 0, 400, 400), Rect::new(0, 0, 800, 600), 1.0);
+        named_arrow(&mut a);
+        let free = a.label_strip(&monitors).unwrap().strip;
+        a.bar = free;
+        a.doc.sel = Rect::new(0, 0, 780, 580);
+        let shown = a.label_strip(&monitors).unwrap();
+        assert!(shown.strip.intersect(&a.bar).is_empty() && shown.card.intersect(&a.bar).is_empty(), "{:?} {:?}", shown.strip, a.bar);
+    }
+
+    #[test]
+    fn a_tool_letter_picks_its_tool_and_the_named_line_keeps_its_text() {
+        let mut a = Annot::new(Rect::new(0, 0, 400, 400), Rect::new(0, 0, 500, 500), 1.0);
+        let id = named_arrow(&mut a);
+        a.pick_tool(Tool::of_letter('r').unwrap());
+        assert_eq!((a.doc.tool, a.doc.editing(), a.doc.selected), (Tool::Rect, None, None));
+        let Kind::Arrow(s) = &a.doc.item(id).unwrap().kind else { panic!() };
+        assert_eq!(s.label.text, "place order");
+    }
+
+    #[test]
+    fn above_and_below_are_named_left_and_right_on_a_steep_line() {
+        use crate::annot::line::{LabelChoice, Side};
+        for (side, level, steep) in [(Side::Above, "Above the line", "Left of the line"), (Side::Below, "Below the line", "Right of the line")] {
+            assert_eq!((crate::text::label_choice(LabelChoice::Side(side), false), crate::text::label_choice(LabelChoice::Side(side), true)), (level, steep));
+        }
     }
 }

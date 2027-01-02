@@ -689,6 +689,8 @@ fn test_press(at: (i32, i32), cx: &mut App) {
 /// One step of the debug build's test script (`testhook`), through the functions a key or a click calls.
 #[cfg(debug_assertions)]
 pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
+    use crate::annot::boxed::BoxChoice;
+    use crate::annot::line::LabelChoice;
     use crate::testhook::Step;
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
     match step {
@@ -757,7 +759,17 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
                 annot_pointer(Ptr::Up, to, false, 1, cx);
             }
         }
-        Step::Box(choice) => annot_do(BarAction::Box(choice), cx),
+        // (with a line's text selected, `font=` and `text_size=` are its)
+        Step::Box(choice) => {
+            let named = state.read(cx).annot.as_ref().is_some_and(|a| a.doc.label_shown().is_some());
+            match choice {
+                BoxChoice::Font(f) if named => annot_do(BarAction::Label(LabelChoice::Font(f)), cx),
+                BoxChoice::Size(s) if named => annot_do(BarAction::Label(LabelChoice::Size(s)), cx),
+                _ => annot_do(BarAction::Box(choice), cx),
+            }
+        }
+        Step::Label(choice) => annot_do(BarAction::Label(choice), cx),
+        Step::TextCard => annot_do(BarAction::LabelCard, cx),
         Step::Layer(to) => annot_do(BarAction::Layer(to), cx),
         Step::Double(at) => {
             for clicks in [1, 2] {
@@ -1070,7 +1082,8 @@ fn annot_after(cx: &mut App) {
         }
         // (what they were open for is gone: one panel never turns into the other)
         let picking = a.panel == Some(Options::Shapes) && a.doc.tool == Tool::Shape && a.doc.selected.is_none();
-        if a.panel != a.options_offered() && !picking {
+        let labelled = a.panel == Some(Options::Text) && a.doc.label_shown().is_some() && a.doc.editing().is_none();
+        if a.panel != a.options_offered() && !picking && !labelled {
             a.panel = None;
         }
         cx.notify();
@@ -1304,6 +1317,24 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
             state.update(cx, |s, cx| {
                 if let Some(a) = s.annot.as_mut() {
                     a.doc.choose_line(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Label(choice) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.choose_label(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::LabelCard => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.panel = (a.panel != Some(Options::Text)).then_some(Options::Text);
                 }
                 cx.notify();
             });

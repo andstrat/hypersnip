@@ -12,9 +12,9 @@ use super::boxed::{BoxChoice, BoxLook, Boxed, CORNERS};
 use super::shapes::{self, Entry, Form};
 use super::edit::Editor;
 use super::input::Move;
-use super::line::{self, Choice, Head, Look, Shape};
+use super::line::{self, Choice, Head, Label, LabelChoice, LabelLook, Look, Place, Placed, Shape};
 use super::markup::{self, Button};
-use super::text_layout::{self, Layout, Setting, TextFont};
+use super::text_layout::{self, Align, Layout, Setting, TextFont};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -504,6 +504,9 @@ fn line_parts(s: &Shape, width: f32) -> Vec<Part> {
         };
         Part::Area(points.iter().fold(FRect::from_pts(points[0], points[0]), |r, p| r.union(&FRect::from_pts(*p, *p))).inflate(rim))
     }));
+    if s.label.has_text() {
+        parts.push(Part::Area(s.place_label(width).around(4.0 + s.label.edge())));
+    }
     parts
 }
 
@@ -710,6 +713,19 @@ impl Item {
                 };
             }
             Kind::Text { text, width, md, layout, .. } => *layout = lay_out(text, em, Some(*width), *md, typing, true),
+            // (a line's `width` is its stroke's; its text has its own size, and breaks only where the user did)
+            Kind::Arrow(s) | Kind::Line(s) => {
+                let l = &mut s.label;
+                l.layout = if l.text.is_empty() && !typing {
+                    Arc::default()
+                } else {
+                    let set = Setting { em: l.em.round().max(1.0), width: None, markdown: l.md, font: l.look.font };
+                    let mut layout = lay_out_in(&l.text, set, typing, true);
+                    let wide = layout.width;
+                    layout.align(Align::Middle, wide);
+                    Arc::new(layout)
+                };
+            }
             Kind::Number { label, md, layout, .. } => {
                 *layout = if label.is_empty() { Arc::default() } else { lay_out(label, step_label_font(em), None, *md, typing, false) };
             }
@@ -1224,8 +1240,9 @@ pub struct Doc {
     /// 0, 1 or 2: the three sizes.
     pub size: usize,
     pub censor: CensorMode,
-    /// What the next arrow and the next line look like.
+    /// What the next arrow and the next line look like, and their texts.
     looks: [Look; 2],
+    label_looks: [LabelLook; 2],
     /// What the next rectangle, ellipse and shape look like.
     box_looks: [BoxLook; 3],
     /// The entry of the picker chosen last: what the Shapes tool draws.
@@ -1275,6 +1292,7 @@ impl Doc {
             size: 1,
             censor: CensorMode::Pixelate,
             looks: [Look::of(Tool::Arrow), Look::of(Tool::Line)],
+            label_looks: [LabelLook::default(); 2],
             box_looks: [BoxLook::default(); 3],
             shape: shapes::first_entry(),
             connect_steps: false,
@@ -1471,6 +1489,13 @@ impl Doc {
         let reachable = |p: PtF| sel.contains(p) && (self.zoom > 1.0 || self.sel_handle_at(p).is_none());
         let inside = |(g, p): (Grip, PtF)| if matches!(g, Grip::NewBend(_) | Grip::Tip) && !reachable(p) { (g, (p.0.clamp(s.l, s.r), p.1.clamp(s.t, s.b))) } else { (g, p) };
         let mut out: Vec<(Grip, PtF)> = it.grips(unit).into_iter().map(inside).collect();
+        // (a line's text wins over what bends it in the middle of a part)
+        if let Kind::Arrow(s) | Kind::Line(s) = &it.kind
+            && s.label.has_text()
+        {
+            let at = s.place_label(it.width);
+            out.retain(|(g, p)| !(matches!(g, Grip::NewBend(_) | Grip::Middle) && at.contains(*p, 2.0 * unit)));
+        }
         if let Kind::Boxed(b) = &it.kind {
             // (outside the top side; else, where that cannot be reached, outside the bottom one, else inside the top one)
             let (x, out_by) = (b.middle().0, ROTATE_OUT * unit);
@@ -1519,6 +1544,7 @@ impl Doc {
                 let inside = if b.form == Form::Rect { b.r.inflate(-in_by).contains(q) } else { b.in_body(p) && !b.on_border(p, in_by) };
                 inside || b.text_box(it.width).is_some_and(|t| t.contains(q))
             }
+            Kind::Arrow(s) | Kind::Line(s) => s.place_label(it.width).contains(p, 2.0 * self.reach_unit()),
             _ => false,
         }
     }
@@ -1530,6 +1556,10 @@ impl Doc {
             Kind::Text { at, layout, .. } => (*at, layout, p),
             Kind::Number { at, layout, .. } => ((at.0 + it.width * 1.35, at.1 - layout.height / 2.0), layout, p),
             Kind::Boxed(b) => (b.text_origin(it.width), &b.layout, b.to_local(p)),
+            Kind::Arrow(s) | Kind::Line(s) => {
+                let at = s.place_label(it.width);
+                (at.origin(), &s.label.layout, at.to_local(p))
+            }
             _ => return None,
         };
         Some(layout.position_at(p.0 - origin.0.round(), p.1 - origin.1.round()))
@@ -1585,8 +1615,8 @@ impl Doc {
         match &mut kind {
             Kind::Text { md, bg, .. } => (*md, *bg) = (self.markdown, self.background),
             Kind::Number { md, .. } => *md = self.markdown,
-            Kind::Arrow(s) => s.look = self.looks[0],
-            Kind::Line(s) => s.look = self.looks[1],
+            Kind::Arrow(s) => (s.look, s.label) = (self.looks[0], new_label(self.label_looks[0], self.markdown, self.unit)),
+            Kind::Line(s) => (s.look, s.label) = (self.looks[1], new_label(self.label_looks[1], self.markdown, self.unit)),
             Kind::Boxed(b) => {
                 // (a shape's corners are its own, from its entry)
                 let radius = b.look.radius;
@@ -1826,6 +1856,55 @@ impl Doc {
         }
     }
 
+    /// The selected line with a text: its id, what is chosen for the text and where it stands. The strip at the text shows this.
+    pub fn label_shown(&self) -> Option<(u32, LabelLook, Placed)> {
+        let it = self.item(self.selected?)?;
+        let (Kind::Arrow(s) | Kind::Line(s)) = &it.kind else { return None };
+        s.label.has_text().then(|| (it.id, s.label.look, s.place_label(it.width)))
+    }
+
+    /// A choice for a line's text: for the selected one, and for the lines drawn with the same tool from now on. (A place that a
+    /// drag set is not a choice and does not pass on.)
+    pub fn choose_label(&mut self, choice: LabelChoice) {
+        let Some((id, look, _)) = self.label_shown() else { return };
+        let Some(ix) = self.item(id).and_then(|i| look_ix(tool_of(&i.kind))) else { return };
+        if !matches!(choice, LabelChoice::Place(Place::At(_))) {
+            self.label_looks[ix] = self.label_looks[ix].with(choice);
+        }
+        let now = look.with(choice);
+        if now == look {
+            return;
+        }
+        self.step_for(id);
+        let unit = self.unit;
+        if let Some(i) = self.item_mut(id) {
+            if let Kind::Arrow(s) | Kind::Line(s) = &mut i.kind {
+                (s.label.look, s.label.em) = (now, now.size.em(unit));
+            }
+            i.relayout(false);
+        }
+    }
+
+    /// A line's text was dragged to this place along it. The history step is the drag's, and the place stays this line's own.
+    pub fn move_label(&mut self, id: u32, place: Place) {
+        if let Some(Item { kind: Kind::Arrow(s) | Kind::Line(s), .. }) = self.item_mut(id) {
+            s.label.look.place = place;
+        }
+    }
+
+    /// What a double click at `p` types into: the line that is hit on top (with the Select, Arrow or Line tool), else what
+    /// [`Doc::box_at`] finds.
+    pub fn type_target(&self, p: PtF) -> Option<u32> {
+        let tol = self.tolerance();
+        if matches!(self.tool, Tool::Select | Tool::Arrow | Tool::Line)
+            && let Some((ix, i)) = self.items.iter().enumerate().rev().find(|(_, i)| i.hit(p, tol))
+            && matches!(i.kind, Kind::Arrow(_) | Kind::Line(_))
+        {
+            return (!self.filled_over(ix)).then_some(i.id);
+        }
+        self.box_at(p)
+    }
+
     /// The selected rectangle, ellipse or shape.
     fn selected_box(&self) -> Option<&Boxed> {
         match &self.item(self.selected?)?.kind {
@@ -1984,6 +2063,7 @@ impl Doc {
             Some(Kind::Text { text, .. }) => Editor::new(text, false),
             Some(Kind::Number { label, .. }) => Editor::new(label, true),
             Some(Kind::Boxed(b)) => Editor::new(&b.text, false),
+            Some(Kind::Arrow(s) | Kind::Line(s)) => Editor::new(&s.label.text, false),
             _ => return,
         };
         self.push_undo();
@@ -2008,6 +2088,7 @@ impl Doc {
             Kind::Text { text, .. } => *text = now,
             Kind::Number { label, .. } => *label = now,
             Kind::Boxed(b) => b.text = now,
+            Kind::Arrow(s) | Kind::Line(s) => s.label.text = now,
             _ => return false,
         }
         i.relayout(true);
@@ -2028,6 +2109,7 @@ impl Doc {
             Kind::Text { md: true, .. } => Some(true),
             Kind::Number { md: true, .. } => Some(false),
             Kind::Boxed(ref b) if b.md => Some(true),
+            Kind::Arrow(ref s) | Kind::Line(ref s) if s.label.md => Some(true),
             _ => None,
         }
     }
@@ -2079,6 +2161,7 @@ impl Doc {
         match &self.item(self.editing()?)?.kind {
             Kind::Text { layout, .. } | Kind::Number { layout, .. } => Some(layout.clone()),
             Kind::Boxed(b) => Some(b.layout.clone()),
+            Kind::Arrow(s) | Kind::Line(s) => Some(s.label.layout.clone()),
             _ => None,
         }
     }
@@ -2131,9 +2214,14 @@ impl Doc {
             {
                 b.text.clear();
             }
+            if let Kind::Arrow(s) | Kind::Line(s) = &mut i.kind
+                && !s.label.has_text()
+            {
+                s.label.text.clear();
+            }
             i.relayout(false);
         }
-        if matches!(self.item(id).map(|i| &i.kind), Some(Kind::Number { .. } | Kind::Boxed(_))) {
+        if matches!(self.item(id).map(|i| &i.kind), Some(Kind::Number { .. } | Kind::Boxed(_) | Kind::Arrow(_) | Kind::Line(_))) {
             self.drop_unchanged_step(id);
             return;
         }
@@ -2160,6 +2248,11 @@ impl Doc {
             self.undo.pop();
         }
     }
+}
+
+/// A new line's text: none yet, looking as the tool's last choices.
+fn new_label(look: LabelLook, md: bool, unit: f32) -> Label {
+    Label { look, md, em: look.size.em(unit), ..Label::default() }
 }
 
 /// Where [`Doc`] keeps the tool's line options.
@@ -3308,5 +3401,108 @@ mod tests {
         // a bubble's tail is covered inside too
         let bubble = shape_item(&mut d, "bubblerect", r, |b| *b = b.with_tip((230.0, 300.0)));
         assert!(touch(&parts_of(&bubble), &around((231.0, 280.0))) && !touch(&parts_of(&bubble), &around((300.0, 260.0))));
+    }
+
+    // ---- texts on lines
+
+    fn named_line(d: &mut Doc, tool: Tool, a: PtF, b: PtF, text: &str) -> u32 {
+        d.tool = tool;
+        let item = d.new_item(if tool == Tool::Arrow { Kind::arrow(a, b) } else { Kind::line(a, b) });
+        let id = d.add(item);
+        d.edit_text(id);
+        d.type_text(text);
+        d.finish_edit();
+        id
+    }
+
+    fn label_of(d: &Doc, id: u32) -> &Label {
+        let (Kind::Arrow(s) | Kind::Line(s)) = &d.item(id).unwrap().kind else { panic!() };
+        &s.label
+    }
+
+    #[test]
+    fn a_lines_text_is_one_step_emptied_it_goes_and_the_line_stays_and_it_moves_with_the_line() {
+        let mut d = doc();
+        let id = named_line(&mut d, Tool::Arrow, (100., 200.), (400., 200.), "place order");
+        assert_eq!((label_of(&d, id).text.as_str(), d.selected, d.undo_depth()), ("place order", Some(id), 2));
+        assert!(label_of(&d, id).layout.width > 40.0 && label_of(&d, id).look.side == line::Side::Above);
+        let bounds = d.item(id).unwrap().bounds();
+        assert!(bounds.t < 180.0, "the text is part of it: {bounds:?}");
+        let moved = d.item(id).unwrap().moved((10., 20.));
+        let Kind::Arrow(s) = &moved.kind else { panic!() };
+        assert_eq!(s.label.text, "place order");
+        // emptied: the line as it was
+        d.edit_text(id);
+        d.edit(|e| {
+            e.select_all();
+            e.delete_back(false)
+        });
+        d.finish_edit();
+        assert_eq!((label_of(&d, id).text.as_str(), d.items.len(), d.undo_depth()), ("", 1, 3));
+        assert!(d.undo() && label_of(&d, id).text == "place order");
+        // typing that changes nothing is no step
+        d.edit_text(id);
+        d.finish_edit();
+        assert_eq!(d.undo_depth(), 2);
+    }
+
+    #[test]
+    fn a_choice_for_a_text_is_one_step_and_passes_to_the_next_lines_of_its_tool_only() {
+        let mut d = doc();
+        let arrow = named_line(&mut d, Tool::Arrow, (100., 200.), (400., 200.), "a");
+        d.tool = Tool::Select;
+        let depth = d.undo_depth();
+        d.choose_label(LabelChoice::Side(line::Side::Below));
+        d.choose_label(LabelChoice::Side(line::Side::Below));
+        d.choose_label(LabelChoice::Size(crate::annot::boxed::TextSize::XL));
+        assert_eq!(d.undo_depth(), depth + 2);
+        assert_eq!((label_of(&d, arrow).em, d.item(arrow).unwrap().width), (44.0, 4.0), "the line keeps its width");
+        d.set_size(2);
+        assert_eq!(label_of(&d, arrow).em, 44.0, "the bar's sizes change the line only");
+        d.move_label(arrow, Place::At(0.2));
+        let next = named_line(&mut d, Tool::Arrow, (100., 300.), (400., 300.), "b");
+        assert_eq!((label_of(&d, next).look.side, label_of(&d, next).look.place, label_of(&d, next).em), (line::Side::Below, Place::Centre, 44.0));
+        let other = named_line(&mut d, Tool::Line, (100., 400.), (400., 400.), "c");
+        assert_eq!((label_of(&d, other).look.side, label_of(&d, other).em), (line::Side::Above, 22.0));
+        // no strip without a text, and none to choose for
+        d.tool = Tool::Line;
+        let bare = d.new_item(Kind::line((0., 0.), (100., 0.)));
+        let bare = d.add(bare);
+        d.selected = Some(bare);
+        assert!(d.label_shown().is_none());
+    }
+
+    #[test]
+    fn the_handle_in_the_middle_is_not_there_where_the_text_covers_it() {
+        let mut d = doc();
+        let id = named_line(&mut d, Tool::Line, (100., 200.), (400., 200.), "place order");
+        let kinds = |d: &Doc| d.grips_of(d.item(id).unwrap()).into_iter().map(|g| g.0).collect::<Vec<_>>();
+        assert!(kinds(&d).contains(&Grip::NewBend(0)), "above the line the text covers nothing");
+        d.choose_label(LabelChoice::Side(line::Side::On));
+        assert_eq!(kinds(&d), [Grip::Start, Grip::End]);
+    }
+
+    #[test]
+    fn a_fill_takes_a_named_line_whole() {
+        let mut d = doc();
+        let id = named_line(&mut d, Tool::Line, (100., 200.), (400., 200.), "place order");
+        let at = d.label_shown().unwrap().2;
+        let it = d.item(id).unwrap().clone();
+        // an eraser stroke on the letters alone holds the line down with it; one beside them does not
+        let erase = |p: PtF| Item { id: 99, kind: Kind::Erase(vec![p]), color: Color(0, 0, 0), width: 4. };
+        let on_text = [it.clone(), erase((at.centre.0, at.centre.1 - at.h / 2.0 + 3.0))];
+        assert!(split_for_fill(&on_text, &[]).1.is_empty());
+        let beside = [it, erase((at.centre.0, at.centre.1 - 60.0))];
+        assert_eq!(split_for_fill(&beside, &[]).1.len(), 1);
+    }
+
+    #[test]
+    fn the_arrow_keys_take_a_lines_text_along() {
+        let mut d = doc();
+        let id = named_line(&mut d, Tool::Line, (100., 200.), (400., 200.), "go");
+        let before = d.label_shown().unwrap().2.centre;
+        assert!(d.nudge((3., -2.)));
+        assert_eq!(d.label_shown().unwrap().2.centre, (before.0 + 3., before.1 - 2.));
+        assert_eq!(label_of(&d, id).text, "go");
     }
 }

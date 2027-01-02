@@ -43,7 +43,7 @@ pub const NOTICE_BOTTOM: f32 = 96.0;
 /// How long the notice stays when nobody points at it.
 pub const NOTICE_MS: u64 = 6_000;
 
-fn scale_of(m: &Monitor) -> f32 {
+pub fn scale_of(m: &Monitor) -> f32 {
     if m.scale.is_finite() && m.scale > 0.0 { m.scale } else { 1.0 }
 }
 
@@ -127,6 +127,28 @@ pub fn strip_rect(text: &Rect, m: &Monitor, bar: &Rect, width: f32) -> Rect {
         return over;
     }
     if bar.top - h >= m.rect.top { at(bar.top - h) } else { at(bar.bottom) }
+}
+
+/// The strip at a line's text, logical px: seven buttons with pictures of 30, the font button of 52, three rules of 9, 2 between
+/// them and 3 around.
+pub const TEXT_STRIP_W: f32 = 7.0 * 30.0 + 52.0 + 3.0 * 9.0 + 10.0 * 2.0 + 6.0;
+/// Its card of font and size: the word of 64, four buttons of 44 with 2 between them; two rows as the options' are.
+pub const TEXT_CARD_W: f32 = 10.0 + 64.0 + 182.0 + 10.0;
+pub const TEXT_CARD_H: f32 = 10.0 + 2.0 * 34.0 + 6.0 + 10.0;
+
+/// The card of `size` (logical px) that belongs to the strip at `strip`, its right edge at the strip's: below it, else above it.
+/// Whole on the monitor, and not under the annotation bar `bar` where there is a way.
+pub fn card_rect(strip: &Rect, m: &Monitor, bar: &Rect, size: (f32, f32)) -> Rect {
+    let s = scale_of(m);
+    let (w, h, gap) = ((size.0 * s).round() as i32, (size.1 * s).round() as i32, (STRIP_GAP * s).round() as i32);
+    let at = |left: i32, top: i32| {
+        let left = left.min(m.rect.right - w).max(m.rect.left);
+        let top = top.min(m.rect.bottom - h).max(m.rect.top);
+        Rect::new(left, top, left + w, top + h)
+    };
+    let left = strip.right - w;
+    let places = [at(left, strip.bottom + gap), at(left, strip.top - gap - h), at(left, bar.top - gap - h), at(left, bar.bottom + gap), at(strip.left - gap - w, strip.top), at(strip.right + gap, strip.top)];
+    places.into_iter().find(|r| r.intersect(bar).is_empty() && r.intersect(strip).is_empty()).unwrap_or(places[0])
 }
 
 /// The panel of the line options, logical px: three rows of buttons of 44 x 34 with 6 between the rows and 10 around them; 64 for the
@@ -762,6 +784,33 @@ mod tests {
         assert_eq!(beside((995.0, 5.0), 200.0, 20.0, window, bar), (775.0, 25.0), "right of the bar: left of the pointer");
         assert_eq!(beside((310.0, 300.0), 200.0, 20.0, window, (300.0, 320.0, 700.0, 370.0)), (330.0, 80.0), "the bar is below: above it");
     }
+    #[test]
+    fn the_text_strip_and_its_card_are_whole_on_the_monitor_and_clear_of_the_bar_and_each_other() {
+        // 100 % and 1920 x 1080 at 200 %
+        for m in [mon(0, 0, 1920, 1080, 1.0), mon(0, 0, 1920, 1080, 2.0), mon(-1920, 0, 0, 1080, 1.0)] {
+            let s = m.scale;
+            let r = m.rect;
+            let bar = annot_bar_rect(&Rect::new(r.left + 100, 100, r.right - 100, 700), &m);
+            let half = (TEXT_STRIP_W * s / 2.0) as i32;
+            let spots = [(r.left, 0), (r.right - 1, 0), (r.left, 1079), (r.right - 1, 1079), (r.left + 960, 0), (r.left + 960, 1079), (r.left + 960, 500), ((bar.left + bar.right) / 2, bar.top - 40), ((bar.left + bar.right) / 2, bar.bottom + 4)];
+            for (x, y) in spots {
+                let text = Rect::new(x - half, y - 20, x + half, y + 20);
+                let strip = strip_rect(&text, &m, &bar, TEXT_STRIP_W);
+                let card = card_rect(&strip, &m, &bar, (TEXT_CARD_W, TEXT_CARD_H));
+                for (what, p) in [("strip", strip), ("card", card)] {
+                    assert!(p.left >= r.left && p.right <= r.right && p.top >= r.top && p.bottom <= r.bottom, "{what} at {x},{y} scale {s}: {p:?}");
+                    assert!(p.intersect(&bar).is_empty(), "{what} under the bar at {x},{y} scale {s}: {p:?}");
+                }
+                assert!(strip.intersect(&card).is_empty(), "at {x},{y} scale {s}: {strip:?} {card:?}");
+                // (there is room above or below a line this low, so the strip does not cover it)
+                assert!(strip.intersect(&text).is_empty() || !bar.intersect(&text).is_empty(), "at {x},{y} scale {s}: {strip:?}");
+            }
+        }
+        // at the top edge the strip stands below
+        let m = mon(0, 0, 1920, 1080, 1.0);
+        assert!(strip_rect(&Rect::new(500, 5, 800, 40), &m, &Rect::new(0, 900, 10, 910), TEXT_STRIP_W).top >= 40);
+    }
+
     #[test]
     fn the_style_strip_goes_above_below_or_over_the_text_and_stays_on_the_monitor() {
         let m = Monitor { rect: Rect::new(0, 0, 1920, 1080), scale: 1.0 };

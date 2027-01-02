@@ -11,7 +11,7 @@ use tiny_skia::{FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, 
 use super::boxed::{Boxed, Inside};
 use super::censor;
 use super::gdi_text;
-use super::line::{self, Drawn, Head, Pieces};
+use super::line::{self, Drawn, Head, Pieces, Shape};
 use super::shapes::Form;
 use super::model::{self, CODE_GROUND, Color, FRect, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, PtF, SPOTLIGHT_DIM};
 use super::text_layout::Layout;
@@ -147,7 +147,11 @@ pub fn render_ordered(frame: &mut Frame, origin: (i32, i32), order: &[Item], lin
                 lens(&mut pm, &seen, local(*at), it.width, it.color);
             }
             Kind::Erase(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width, &paint(it.color, 1.0, true)),
-            Kind::Line(s) | Kind::Arrow(s) => draw_line(&mut pm, &line::drawn(&s.translate((-origin.0 as f32, -origin.1 as f32)), it.width), it.width, &paint(it.color, 1.0, true)),
+            Kind::Line(s) | Kind::Arrow(s) => {
+                let s = s.translate((-origin.0 as f32, -origin.1 as f32));
+                draw_line(&mut pm, &line::drawn(&s, it.width), it.width, &paint(it.color, 1.0, true));
+                line_text(&mut pm, &s, it.color, it.width);
+            }
             Kind::Boxed(b) => {
                 let b = b.translate((-origin.0 as f32, -origin.1 as f32));
                 if !b.as_picture() {
@@ -306,7 +310,7 @@ fn draw_ground(pm: &mut Pixmap, b: &Boxed, color: Color, width: f32) {
     }
     let ink = paint(color, 1.0, true);
     match b.border(width) {
-        Pieces::Solid => {
+        Pieces::Solid | Pieces::Cut(_) => {
             // (a shape's corners are sharp: dots on its joins, as lines have them, would blunt an arrow's point)
             let join = if b.radius() > 0.0 || b.form == Form::Ellipse { LineJoin::Round } else { LineJoin::Miter };
             let (rings, lines) = b.edges();
@@ -332,14 +336,47 @@ pub fn box_text(pm: &mut Pixmap, b: &Boxed, color: Color, width: f32) {
         return;
     }
     let edge = if b.edged() { (b.em / 8.0).round().max(1.0) as i32 } else { 0 };
+    set_text(pm, &b.layout, at, ink, b.em, edge, b.angle, b.middle());
+}
+
+/// Where [`line_picture`] has its top-left, and its size.
+pub fn line_place(s: &Shape, width: f32) -> ((i32, i32), (u32, u32)) {
+    // (room for the edge, and for letters that lean or hang out)
+    let around = s.place_label(width).around(s.label.edge() + s.label.em * 0.5 + 2.0);
+    let at = (around.l.floor() as i32, around.t.floor() as i32);
+    (at, ((around.r.ceil() as i32 - at.0).max(1) as u32, (around.b.ceil() as i32 - at.1).max(1) as u32))
+}
+
+/// A line's text as one picture on nothing (premultiplied R G B A), and where its top-left goes. The screen shows it, and it is
+/// made as the file's letters are, so the two are the same pixels.
+pub fn line_picture(s: &Shape, color: Color, width: f32) -> Option<(Pixmap, (i32, i32))> {
+    let (at, size) = line_place(s, width);
+    let mut pm = Pixmap::new(size.0, size.1)?;
+    line_text(&mut pm, &s.translate((-at.0 as f32, -at.1 as f32)), color, width);
+    Some((pm, at))
+}
+
+/// A line's text, with its contrasting edge: a screenshot can be any colour under it.
+fn line_text(pm: &mut Pixmap, s: &Shape, color: Color, width: f32) {
+    if !s.label.has_text() {
+        return;
+    }
+    let at = s.place_label(width);
+    set_text(pm, &s.label.layout, at.origin(), color, s.label.em, s.label.edge() as i32, at.angle, at.centre);
+}
+
+/// Letters rendered upright on nothing, with an edge `edge` wide, and laid on with their box's top-left at `at`, then turned by
+/// `angle` around `middle`.
+#[allow(clippy::too_many_arguments)]
+fn set_text(pm: &mut Pixmap, layout: &Layout, at: PtF, ink: Color, em: f32, edge: i32, angle: f32, middle: PtF) {
     // (room for the edge, and for letters that lean or hang out; bilinear sampling then finds nothing at the rim)
-    let pad = edge + (b.em * 0.5).ceil() as i32 + 2;
+    let pad = edge + (em * 0.5).ceil() as i32 + 2;
     let size = |v: f32| (v.ceil() as i32 + 2 * pad).clamp(1, 16_384) as u32;
     // (only as wide as the letters: the layout is as wide as the box, and this runs on every key)
-    let runs = || b.layout.rows.iter().flat_map(|r| &r.runs).filter(|r| !r.text.trim().is_empty());
+    let runs = || layout.rows.iter().flat_map(|r| &r.runs).filter(|r| !r.text.trim().is_empty());
     let (left, right) = runs().fold((f32::MAX, 0.0f32), |(l, r), run| (l.min(run.x), r.max(run.x + run.width())));
     let left = left.min(right).floor();
-    let mut layout = (*b.layout).clone();
+    let mut layout = layout.clone();
     layout.rows.iter_mut().flat_map(|r| &mut r.runs).for_each(|r| r.x -= left);
     layout.width = right - left;
     let Some(mut text) = Pixmap::new(size(layout.width), size(layout.height)) else { return };
@@ -352,8 +389,7 @@ pub fn box_text(pm: &mut Pixmap, b: &Boxed, color: Color, width: f32) {
     }
     draw_text(&mut text, &layout, inside, ink);
     let (x, y) = ((at.0 + left) as i32 - pad, at.1 as i32 - pad);
-    let middle = b.middle();
-    let (turn, quality) = if b.angle == 0.0 { (Transform::identity(), FilterQuality::Nearest) } else { (Transform::from_rotate_at(b.angle.to_degrees(), middle.0, middle.1), FilterQuality::Bilinear) };
+    let (turn, quality) = if angle == 0.0 { (Transform::identity(), FilterQuality::Nearest) } else { (Transform::from_rotate_at(angle.to_degrees(), middle.0, middle.1), FilterQuality::Bilinear) };
     pm.draw_pixmap(x, y, text.as_ref(), &PixmapPaint { quality, ..Default::default() }, turn, None);
 }
 
@@ -409,6 +445,7 @@ fn draw_line(pm: &mut Pixmap, d: &Drawn, width: f32, p: &Paint) {
     };
     match &d.pieces {
         Pieces::Solid => draw(&|pb| push_points(pb, &d.shaft, false), false, Some(round(width))),
+        Pieces::Cut(v) => draw(&|pb| v.iter().for_each(|part| push_points(pb, part, false)), false, Some(round(width))),
         Pieces::Dashes(v) => draw(&|pb| v.iter().for_each(|dash| push_points(pb, dash, false)), false, Some(stroke(width, LineCap::Butt, LineJoin::Round))),
         Pieces::Dots(v) => draw(&|pb| v.iter().for_each(|c| pb.push_circle(c.0, c.1, width / 2.0)), true, None),
     }
@@ -677,6 +714,25 @@ mod tests {
             }
         }
         let before: [u64; 6] = [8865848044600995046, 5428749196611842959, 8618003017692941675, 13219302637847963605, 13038110285384162314, 3966355024068258019];
+        assert_eq!(sums, before);
+    }
+
+    #[test]
+    fn lines_without_a_text_are_the_same_pixel_for_pixel_as_before_there_were_texts() {
+        use crate::annot::line::{Dash, End, Look, Route, Shape};
+        let mut sums = Vec::new();
+        for (route, bends) in [(Route::Straight, vec![]), (Route::Straight, vec![(-200.0, -60.0)]), (Route::Elbow, vec![]), (Route::Curved, vec![]), (Route::Curved, vec![(-220.0, 40.0)])] {
+            for (dash, start, end) in [(Dash::Solid, End::Circle, End::Triangle), (Dash::Dashed, End::Bar, End::OpenArrow), (Dash::Dotted, End::HollowDiamond, End::Diamond)] {
+                let mut d = Doc::new(Rect::new(-300, -80, -100, 80), Rect::new(-1000, -1000, 1000, 1000), 1.0, Color(229, 72, 77));
+                let shape = Shape { bends: bends.clone(), ..Shape::new((-285.5, -40.25), (-115.0, 55.75), Look { route, dash, start, end }) };
+                let it = item(&mut d, Tool::Line, Kind::line(shape.a, shape.b), 4.0);
+                let it = Item { kind: Kind::Line(shape), ..it };
+                let mut f = flat(200, 160, [240, 245, 250]);
+                assert!(render(&mut f, (-300, -80), &[it], false));
+                sums.push(checksum(&f));
+            }
+        }
+        let before: [u64; 15] = [11197542680302873769, 15984480045884929162, 17261140069933355822, 9398695993214233726, 4604216200397057406, 14640403684045259540, 17847020596010291387, 524184489348917170, 13183569171571156607, 8796517497840293098, 18430279833348309714, 4667386412315343166, 18128457411560214938, 10251541425784414542, 6095391854454883758];
         assert_eq!(sums, before);
     }
 
@@ -1375,5 +1431,86 @@ mod tests {
         for with in open {
             assert_eq!(seen(&mut d, with), WHITE, "a see-through one is not part of the picture");
         }
+    }
+
+    // ---- texts on lines
+
+    fn named(d: &mut Doc, a: PtF, b: PtF, choices: &[crate::annot::line::LabelChoice]) -> Item {
+        d.tool = Tool::Line;
+        let it = d.new_item(Kind::line(a, b));
+        let id = d.add(it);
+        d.edit_text(id);
+        d.type_text("HHHH");
+        d.finish_edit();
+        choices.iter().for_each(|c| d.choose_label(*c));
+        d.item(id).unwrap().clone()
+    }
+
+    #[test]
+    fn a_lines_text_is_drawn_in_its_colour_with_a_contrasting_edge_and_as_the_screens_picture() {
+        use crate::annot::line::LabelChoice;
+        for turned in [false, true] {
+            let mut d = doc();
+            d.color = Color(0xE5, 0x48, 0x4D);
+            let it = named(&mut d, (20.0, 60.0), (180.0, 150.0), &[LabelChoice::Turn(turned)]);
+            let Kind::Line(s) = &it.kind else { panic!() };
+            // red on the same red: only the edge tells the letters apart
+            let mut f = flat(200, 200, [0x4D, 0x48, 0xE5]);
+            assert!(render(&mut f, (0, 0), std::slice::from_ref(&it), false));
+            let (picture, at) = line_picture(s, it.color, it.width).unwrap();
+            let place = s.place_label(it.width);
+            let (mut white, mut differ, mut seen) = (0, 0, 0);
+            for (i, p) in picture.data().chunks_exact(4).enumerate() {
+                let (x, y) = (at.0 + (i as u32 % picture.width()) as i32, at.1 + (i as u32 / picture.width()) as i32);
+                if p[3] == 255 && place.contains((x as f32 + 0.5, y as f32 + 0.5), 4.0) {
+                    seen += 1;
+                    let got = self::at(&f, x as u32, y as u32);
+                    differ += usize::from(got != [p[2], p[1], p[0]]);
+                    white += usize::from(got == [255, 255, 255]);
+                }
+            }
+            assert!(seen > 100 && differ == 0, "turned {turned}: {differ} of {seen} pixels differ");
+            assert!(white > 30, "turned {turned}: {white} pixels of the edge");
+        }
+    }
+
+    #[test]
+    fn the_picture_shows_through_the_gap_of_a_line_under_its_text() {
+        use crate::annot::line::{LabelChoice, Side};
+        let mut d = doc();
+        d.color = Color(0, 255, 0);
+        let it = named(&mut d, (10.0, 100.0), (190.0, 100.0), &[LabelChoice::Side(Side::On)]);
+        let Kind::Line(s) = &it.kind else { panic!() };
+        let place = s.place_label(it.width);
+        let mut f = flat(200, 200, [10, 20, 30]);
+        assert!(render(&mut f, (0, 0), std::slice::from_ref(&it), false));
+        let green = [0, 255, 0];
+        assert_eq!((at(&f, 14, 100), at(&f, 186, 100)), (green, green));
+        // (just inside the gap, beside the letters)
+        let beside = (place.centre.0 - place.w / 2.0 - 3.0) as u32;
+        assert_eq!(at(&f, beside, 100), [10, 20, 30]);
+    }
+
+    #[test]
+    fn a_magnifying_glass_enlarges_a_lines_text_with_the_rest() {
+        let mut d = doc();
+        d.color = Color(0, 255, 0);
+        let line = named(&mut d, (20.0, 120.0), (180.0, 120.0), &[]);
+        let Kind::Line(s) = &line.kind else { panic!() };
+        let place = s.place_label(line.width);
+        // (a blue ring, so that only the letters are green)
+        d.color = Color(0, 0, 255);
+        let glass = item(&mut d, Tool::Lens, Kind::Lens { at: place.centre }, 80.0);
+        // letters well outside where the text itself stands, but inside the glass
+        let outside = |items: &[Item]| {
+            let mut f = flat(200, 200, [0, 0, 0]);
+            assert!(render(&mut f, (0, 0), items, false));
+            let c = place.centre;
+            let within = |x: u32, y: u32| (x as f32 - c.0).hypot(y as f32 - c.1) < 76.0 && !place.contains((x as f32, y as f32), 5.0);
+            (0..200).flat_map(|x| (0..200).map(move |y| (x, y))).filter(|(x, y)| within(*x, *y) && at(&f, *x, *y)[1] > 128 && at(&f, *x, *y)[2] < 100).count()
+        };
+        let (plain, enlarged) = (outside(std::slice::from_ref(&line)), outside(&[line.clone(), glass]));
+        // (the line itself is there both times, and wider in the glass)
+        assert!(enlarged > plain + 60, "{plain} {enlarged}");
     }
 }

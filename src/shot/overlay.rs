@@ -179,6 +179,7 @@ impl Render for OverlayView {
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         let accent_colour = accent(cx);
         let mut strip = None;
+        let mut label_strip_shown = None;
         let mut panel = None;
         let (m, target, limit, mode, dragging, annotating, layer, handles) = {
             let st = self.state.read(cx);
@@ -198,7 +199,8 @@ impl Render for OverlayView {
                     let handles = if zoomed { Vec::new() } else { annotate::sel_handles(&a.doc, m, accent_colour) };
                     strip = style_strip(a, &m, st.model.monitors(), accent_colour, cx);
                     let monitors = st.model.monitors();
-                    panel = line_panel(a, &m, monitors, cx).or_else(|| box_panel(a, &m, monitors, cx)).or_else(|| shape_picker(a, &m, monitors, cx));
+                    label_strip_shown = label_strip(a, &m, monitors, cx);
+                    panel = line_panel(a, &m, monitors, cx).or_else(|| box_panel(a, &m, monitors, cx)).or_else(|| shape_picker(a, &m, monitors, cx)).or_else(|| label_card(a, &m, monitors, cx));
                     (m, Some(a.doc.sel), st.model.limit(), st.model.mode(), false, true, Some(layers), handles)
                 }
                 None => (m, st.model.highlight(), st.model.limit(), st.model.mode(), st.model.dragging(), false, None, Vec::new()),
@@ -273,11 +275,13 @@ impl Render for OverlayView {
             root = root.child(snip).children(handles).children(layers);
         }
         root = root.children(strip);
+        root = root.children(label_strip_shown);
         let (panel, place) = panel.unzip();
         if self.panel != place {
             self.panel = place;
             let on_screen = self.state.read(cx).annot.as_ref().filter(|_| place.is_some()).and_then(|a| match a.panel? {
                 Options::Shapes => Some(plan::picker_rect(&a.bar, &m).0),
+                Options::Text => a.label_strip(self.state.read(cx).model.monitors()).map(|s| s.card),
                 options => Some(plan::panel_rect(&a.bar, &m, options.size())),
             });
             crate::snip::place::keep_pointer_over(super::hwnd_of(window), on_screen);
@@ -398,6 +402,127 @@ fn style_strip(a: &Annot, m: &Monitor, monitors: &[Monitor], accent: Hsla, cx: &
         );
     }
     Some(strip)
+}
+
+/// A button of the strip at a line's text or of its card.
+fn label_button(id: (&'static str, usize), lit: bool, w: f32, h: f32, tip: &'static str, action: BarAction, c: &super::bar::Colors) -> Stateful<Div> {
+    let hover = c.hover;
+    let (accent, on_accent) = (c.accent, c.on_accent);
+    div()
+        .id(id)
+        .w(px(w))
+        .h(px(h))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .map(|d| if lit { d.bg(accent).text_color(on_accent) } else { d.hover(move |s| s.bg(hover)) })
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            cx.defer(move |cx| super::annot_do(action, cx));
+        })
+}
+
+/// The strip at the selected line's text: side, place, turning, and the button of font and size. A press on it stops here, so that
+/// it does not draw.
+fn label_strip(a: &Annot, m: &Monitor, monitors: &[Monitor], cx: &App) -> Option<Stateful<Div>> {
+    use crate::annot::line::{LabelChoice, Place, Side};
+    let shown = a.label_strip(monitors)?;
+    if shown.monitor != m.rect {
+        return None;
+    }
+    let (x, y, ..) = geom::to_local(m, shown.strip);
+    let (look, _) = super::bar::look_of(cx);
+    let c = super::bar::Colors::of(&look);
+    let (chosen, steep) = (shown.look, shown.placed.steep);
+    let rule = || div().w(px(1.)).h(px(18.)).mx(px(4.)).flex_shrink_0().bg(c.separator);
+    let button = |i: usize, choice: LabelChoice, lit: bool| {
+        let col = if lit { c.on_accent } else { c.text };
+        label_button(("label", i), lit, 30.0, 26.0, crate::text::label_choice(choice, steep), BarAction::Label(choice), &c).child(annotate::label_choice_picture(choice, steep, col))
+    };
+    let sides = [Side::Above, Side::On, Side::Below].into_iter().enumerate().map(|(i, s)| button(i, LabelChoice::Side(s), chosen.side == s));
+    let places = [Place::Left, Place::Centre, Place::Right].into_iter().enumerate().map(|(i, p)| button(3 + i, LabelChoice::Place(p), chosen.place == p));
+    let open = a.panel == Some(Options::Text);
+    let more = label_button(("label", 7), open, 52.0, 26.0, crate::text::font_and_size(), BarAction::LabelCard, &c)
+        .gap(px(3.))
+        .child(div().font_family(chosen.font.family()).child("Aa"))
+        .child(div().text_size(px(10.)).child(["S", "M", "L", "XL"][chosen.size as usize]))
+        .child(Icon::new(IconName::ChevronDown).size(px(10.)));
+    let strip = div()
+        .id("label-strip")
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(plan::TEXT_STRIP_W))
+        .h(px(plan::STRIP_H))
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .px(px(3.))
+        .rounded(px(9.))
+        .bg(Hsla { a: 1.0, ..look.palette.card_bg })
+        .text_color(c.text)
+        .text_size(px(13.))
+        .shadow_md()
+        .cursor_default()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(sides)
+        .child(rule())
+        .children(places)
+        .child(rule())
+        .child(button(6, LabelChoice::Turn(!chosen.turn), chosen.turn))
+        .child(rule())
+        .child(more);
+    Some(strip)
+}
+
+/// The card of font and size beside that strip.
+fn label_card(a: &Annot, m: &Monitor, monitors: &[Monitor], cx: &App) -> Option<(Stateful<Div>, Bounds<Pixels>)> {
+    use crate::annot::boxed::{BoxChoice, TextSize};
+    use crate::annot::line::LabelChoice;
+    use crate::annot::text_layout::TextFont;
+    a.panel.filter(|p| *p == Options::Text)?;
+    let shown = a.label_strip(monitors)?;
+    if shown.monitor != m.rect {
+        return None;
+    }
+    let (x, y, ..) = geom::to_local(m, shown.card);
+    let place = Bounds::new(point(px(x), px(y)), gpui_kit::size(px(plan::TEXT_CARD_W), px(plan::TEXT_CARD_H)));
+    let (theme, _) = super::bar::look_of(cx);
+    let c = super::bar::Colors::of(&theme);
+    let row = |word: &'static str| div().flex().items_center().h(px(34.)).gap(px(2.)).child(div().w(px(62.)).flex_shrink_0().truncate().text_color(c.secondary).child(word));
+    let fonts = TextFont::ALL.into_iter().enumerate().map(|(i, f)| {
+        let choice = LabelChoice::Font(f);
+        label_button(("label-font", i), shown.look.has(choice), 44.0, 34.0, crate::text::box_choice(BoxChoice::Font(f)), BarAction::Label(choice), &c).font_family(f.family()).text_size(px(15.)).child("Aa")
+    });
+    let sizes = TextSize::ALL.into_iter().enumerate().map(|(i, s)| {
+        let choice = LabelChoice::Size(s);
+        label_button(("label-size", i), shown.look.has(choice), 44.0, 34.0, crate::text::box_text_size(), BarAction::Label(choice), &c).child(["S", "M", "L", "XL"][i])
+    });
+    let card = div()
+        .id("label-card")
+        .absolute()
+        .left(place.origin.x)
+        .top(place.origin.y)
+        .w(place.size.width)
+        .h(place.size.height)
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(px(10.))
+        .bg(Hsla { a: 1.0, ..theme.palette.card_bg })
+        .text_color(c.text)
+        .text_size(px(12.))
+        .shadow_md()
+        .cursor_default()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(row(crate::text::box_font()).children(fonts))
+        .child(row(crate::text::box_text_size()).children(sizes));
+    Some((card, place))
 }
 
 /// The line options beside the annotation bar, in the overlay of the monitor the bar is on, and their place in it. A press on them

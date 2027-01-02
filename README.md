@@ -34,6 +34,10 @@ are planned. It can already record short GIF clips (described below); longer rec
   opens the choices. They apply to the selected line and to the next ones of that tool, until the snip ends. Drag the small dot in the middle of a
   line to bend it, double-click a bend to remove it; an elbow has its middle segment to drag. A new line stays selected, so it
   can be bent, recoloured and resized at once; press A or L again, or click beside it, before choosing a colour for the next one.
+  Double-click a line or arrow to give it a text (Enter ends, Shift+Enter makes a new row); the text follows the line. A strip at
+  the selected line's text puts it above, on or below the line (on it, the line leaves a gap; left or right of a steep line),
+  left, centred or right along it, turns it with the line, and offers four fonts and four sizes; the choices pass to the next
+  lines of that tool. Drag the text to slide it along the line. Empty it to remove it.
   Rectangles can have a solid, dashed or dotted border, rounded corners and a fill: hachure, solid, zigzag, cross-hatch, dots,
   sunburst, dashed or zigzag lines, in the border's colour or one of its own (picking a colour turns on hachure). The rectangle
   button at the end of the bar's first row opens the choices; they apply to the selected rectangle and to the next ones, until the
