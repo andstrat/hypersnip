@@ -20,16 +20,8 @@ pub struct Entry {
     pub thumb: Frame,
 }
 
-/// `HYPERSNIP_CONFIG_DIR` takes the buffer along, so that a test run keeps to its own folder.
 pub fn dir() -> Option<PathBuf> {
-    dir_from(std::env::var_os("HYPERSNIP_CONFIG_DIR"), std::env::var_os("LOCALAPPDATA"))
-}
-
-fn dir_from(config: Option<std::ffi::OsString>, local: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    match config.filter(|d| !d.is_empty()) {
-        Some(d) => Some(PathBuf::from(d).join("buffer")),
-        None => local.filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("hypersnip").join("buffer")),
-    }
+    crate::settings::local_dir().map(|d| d.join("buffer"))
 }
 
 fn file(dir: &Path, id: u64) -> PathBuf {
@@ -187,12 +179,5 @@ mod tests {
         assert!(save(&dir, &picture(0)).is_err());
         assert!(list(&dir.join("buffer"), (8, 8)).map_or(true, |v| v.is_empty()));
         let _ = std::fs::remove_file(&dir);
-    }
-
-    #[test]
-    fn the_folder_follows_the_test_override_and_else_stays_on_this_computer() {
-        assert_eq!(dir_from(Some("t".into()), Some("l".into())), Some(PathBuf::from("t").join("buffer")));
-        assert_eq!(dir_from(Some("".into()), Some("l".into())), Some(PathBuf::from("l").join("hypersnip").join("buffer")));
-        assert_eq!(dir_from(None, None), None);
     }
 }

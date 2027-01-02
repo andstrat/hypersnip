@@ -221,6 +221,14 @@ pub fn tools_on() -> &'static str {
 pub fn tools_off() -> &'static str {
     t!("Drawing tools after a region: off. A region is copied as soon as it is drawn")
 }
+/// The toolbar's button for the region of the last finished snip.
+pub fn again() -> &'static str {
+    t!("Take the last region again (R)")
+}
+/// The same button greyed out: nothing was snipped yet, or the monitors are different now.
+pub fn again_none() -> &'static str {
+    t!("No earlier region fits these monitors")
+}
 pub fn open_settings() -> &'static str {
     t!("Settings")
 }
@@ -269,6 +277,15 @@ pub fn hotkey_hint() -> &'static str {
 }
 pub fn hotkey_taken() -> &'static str {
     t!("Another program has this shortcut")
+}
+pub fn repeat_hotkey() -> &'static str {
+    t!("Hotkey for the last region")
+}
+pub fn repeat_hotkey_hint() -> &'static str {
+    t!("Takes the region of the last snip again in a new picture of the screen, without choosing it. When there is no such region or its monitor is gone, a normal snip starts. hypersnip keeps running to hold this one too")
+}
+pub fn hotkey_in_use() -> &'static str {
+    t!("The other hotkey has this shortcut. Press another one")
 }
 /// The button beside the waiting shortcut field: Print Screen never reaches the field as a key press (Windows hands programs only
 /// its release, and the toolkit has no name for the key). The field polls the key itself; the button picks it too.

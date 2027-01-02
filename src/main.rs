@@ -26,10 +26,11 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use gpui_kit::*;
 
-use win::hotkey_host::HotkeyHost;
+use hotkey::Which;
+use win::hotkey_host::{Event, HotkeyHost};
 use win::single::{Claim, Signal};
 
-/// The hotkey's thread, held so that the hotkey is taken away when the program ends.
+/// The hotkeys' thread, held so that the hotkeys are taken away when the program ends.
 struct HotkeyHostGlobal(HotkeyHost);
 
 impl Global for HotkeyHostGlobal {}
@@ -75,7 +76,7 @@ fn main() {
     // (an older version left running after an update was ended for this start: with a hotkey set this one stays in its place to
     // hold it, whatever it was started for)
     let asked = args.snip || args.open.is_some();
-    let resident = !asked || (replaced && !settings::load().hotkey.is_empty());
+    let resident = !asked || (replaced && settings::load().any_hotkey());
     let delay = Duration::from_secs(u64::from(args.delay));
 
     // No window is the normal state of this program (the resident one has none; a snip's overlay closes before its notice opens): on
@@ -122,21 +123,29 @@ fn main() {
 /// A plain start or the sign-in start: the hotkey's thread, and the settings window when it was a plain start. With no hotkey set the
 /// process only lives as long as the settings window (`settings_closed`); the sign-in start with none ends at once.
 fn run_resident(open_settings: bool, cx: &mut App) {
-    let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-    let hotkey = hotkey::Hotkey::parse(&cx.global::<settings::Settings>().hotkey);
-    match HotkeyHost::start(tx, hotkey) {
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
+    let (wanted, any) = {
+        let s = cx.global::<settings::Settings>();
+        (s.hotkeys(), s.any_hotkey())
+    };
+    match HotkeyHost::start(tx, wanted) {
         Some(host) => cx.set_global(HotkeyHostGlobal(host)),
         None => log::warn!("running without a hotkey"),
     }
     cx.spawn(async move |cx| {
-        while rx.next().await.is_some() {
-            cx.update(shot::start);
+        while let Some(event) = rx.next().await {
+            cx.update(|cx| match event {
+                Event::Pressed(Which::Snip) => shot::start(cx),
+                Event::Pressed(Which::Again) => shot::start_again(cx),
+                // (the settings window says which keys another program has)
+                Event::Applied => settings_view::redraw(cx),
+            });
         }
     })
     .detach();
     // (started by Windows with nothing to hold: a stale entry, or a hotkey cleared by hand in the file: it ends once its entry is gone)
-    let end_after = !open_settings && hotkey.is_none();
-    sync_autostart(hotkey.is_some(), end_after, cx);
+    let end_after = !open_settings && !any;
+    sync_autostart(any, end_after, cx);
     if open_settings {
         settings_view::open(cx);
     }
@@ -164,14 +173,24 @@ fn sync_autostart(has_hotkey: bool, then_quit: bool, cx: &mut App) {
     .detach();
 }
 
-/// The settings window changed the hotkey (or cleared it).
+/// The settings window changed a hotkey (or cleared it).
 pub fn hotkey_changed(cx: &mut App) {
-    let hk = hotkey::Hotkey::parse(&cx.global::<settings::Settings>().hotkey);
+    let (wanted, any) = {
+        let s = cx.global::<settings::Settings>();
+        (s.hotkeys(), s.any_hotkey())
+    };
     if let Some(host) = cx.try_global::<HotkeyHostGlobal>() {
-        host.0.set_hotkey(hk);
+        host.0.set_hotkeys(wanted);
     }
-    // (a cleared hotkey with no window open leaves nothing to keep the process for)
-    shot::end_when_idle(hk.is_none() && !settings_view::is_open(cx), cx);
+    // (no hotkey left and no window open: there is nothing to keep the process for)
+    shot::end_when_idle(!any && !settings_view::is_open(cx), cx);
+}
+
+/// A field of the settings window begins to wait for keys (`true`): no hotkey is held until it is over.
+pub fn pause_hotkeys(on: bool, cx: &App) {
+    if let Some(host) = cx.try_global::<HotkeyHostGlobal>() {
+        host.0.pause(on);
+    }
 }
 
 /// The settings window was closed: with a hotkey the process stays to hold it, without one it ends.
@@ -180,11 +199,11 @@ pub fn settings_closed(cx: &mut App) {
         cx.quit();
         return;
     }
-    let none = cx.global::<settings::Settings>().hotkey.is_empty();
+    let none = !cx.global::<settings::Settings>().any_hotkey();
     shot::end_when_idle(none, cx);
 }
 
-/// Whether the hotkey's thread holds the wanted hotkey now (false when none is wanted).
-pub fn hotkey_registered(cx: &App) -> bool {
-    cx.try_global::<HotkeyHostGlobal>().is_some_and(|h| h.0.hotkey_registered())
+/// Whether another program has the keys of this hotkey.
+pub fn hotkey_taken_elsewhere(which: Which, cx: &App) -> bool {
+    cx.try_global::<HotkeyHostGlobal>().is_some_and(|h| h.0.taken_elsewhere(which))
 }

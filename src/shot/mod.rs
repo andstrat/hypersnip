@@ -5,6 +5,7 @@
 //!
 //! HOW TO START IT
 //! * the global hotkey of the settings, held by the resident process (it has no tray icon), and the delay buttons of the settings window;
+//! * the hotkey for the last region ([`start_again`]), held the same way: the region of the last snip is chosen at once;
 //! * `hypersnip.exe --snip`: asks the resident one over the single-instance pipe (`win::single`); when none runs, a process of its own
 //!   does one snip and ends when it is over ([`run_standalone`]). rustyfiles' Win+Shift+S starts it this way.
 //! * a click on the Windows notification: `hypersnip.exe --open hypersnip:snip/<id>` opens that snip again ([`revisit`]), the same way.
@@ -17,7 +18,7 @@
 //! NOTHING TAKES THE FOREGROUND. Every window here is `WS_EX_NOACTIVATE` and answers a click's activation with `MA_NOACTIVATE` itself
 //! (the toolkit answers `MA_ACTIVATE`): the program the user was in keeps the keyboard, a click does not raise an overlay over its own
 //! toolbar, and there is nothing to give back. So the keys are not read from a focused window. While the overlay is up a hook for
-//! Escape, Tab and F (`snip::keys`) reports them AND swallows them, so the same Escape does not also cancel the dialog or leave the
+//! Escape, Tab, F and R (`snip::keys`) reports them AND swallows them, so the same Escape does not also cancel the dialog or leave the
 //! full-screen video underneath; if the hook cannot be installed Escape's state is looked at instead (`place::escape_down`) and the key
 //! does reach the other program. Every other key still goes to the program underneath.
 //!
@@ -29,7 +30,7 @@
 //! ANNOTATING (step 1b). A chosen region (a drag, a window, a monitor) does not end the snip any more: it stays on the screen with its
 //! handles, the mode toolbar is replaced by the annotation bar beside it (`annot_bar.rs`), and the user draws on it (`annotate.rs`, the
 //! model is `crate::annot`) until Copy, Save or Enter. The keys of that phase (tool letters, text, Ctrl+Z, Enter...) are read by the
-//! SAME hook that already takes Escape, Tab and F, extended for it (`snip::keys`); the overlay still never takes the foreground. The
+//! SAME hook that already takes Escape, Tab, F and R, extended for it (`snip::keys`); the overlay still never takes the foreground. The
 //! decision, and why the other way (activating the overlay once the user starts typing) was not taken, are in `annot/mod.rs`.
 //!
 //! THE FILES
@@ -73,6 +74,7 @@ use crate::settings::{AfterSnip, Settings};
 use crate::snip::capture::Captured;
 use crate::snip::geom::Monitor;
 use crate::snip::keys::{Key, KeyGrab};
+use crate::snip::last_region::LastRegion;
 use crate::snip::model::{Model, Outcome};
 use crate::win::monitors::MonitorInfo;
 use crate::annot::input::{self, Command};
@@ -120,9 +122,16 @@ pub struct State {
     pub projects: Option<projects::ProjectList>,
     /// The left button went down on the list of projects or closed it: its release is nothing to the picture.
     pub used_up: bool,
+    /// An earlier snip opened again: its place on the screen is artificial, so its region is not kept as the last one.
+    reopened: bool,
 }
 
 impl State {
+    /// What the thread that finishes the snip stores, first of all, for the next one.
+    fn to_keep(&self, region: Rect) -> Option<LastRegion> {
+        (!self.reopened).then(|| LastRegion::of(region, self.model.monitors()))
+    }
+
     /// The colour of the captured screen at `p` (virtual-screen pixels), for the picker.
     pub fn pixel_at(&self, p: (i32, i32)) -> Option<Color> {
         let s = self.sources.iter().find(|s| s.rect.contains(p.0, p.1))?;
@@ -266,7 +275,25 @@ pub fn start_after(wait: Duration, cx: &mut App) {
 /// Starts a snip: the screen is captured on a thread, then the overlay opens. An overlay that is already up is closed and the snip
 /// begins again; nothing is done while a picture is being taken or a copy is being made.
 pub fn start(cx: &mut App) {
-    start_with(None, cx);
+    #[cfg(debug_assertions)]
+    if crate::testhook::first_start_is_again() {
+        return start_again(cx);
+    }
+    start_with(Start::New, cx);
+}
+
+/// The hotkey for the last region: a new picture of the screen, and the region of the last finished snip is chosen on it at once. When
+/// there is none for these monitors it is a normal snip. Like [`start`] it begins again when an overlay is up.
+pub fn start_again(cx: &mut App) {
+    start_with(Start::Again, cx);
+}
+
+/// What a snip starts as. `K` is the kept snip: its id, then the rectangle it was laid on.
+enum Start<K> {
+    New,
+    Reopened(K),
+    /// The region of the last finished snip is chosen already.
+    Again,
 }
 
 /// A click on the Windows notification (`--open hypersnip:snip/<id>`): the kept snip `id` comes back for drawing and saving, as
@@ -274,10 +301,10 @@ pub fn start(cx: &mut App) {
 /// picture is laid in the middle of the monitor under the pointer, and that rectangle is chosen with the drawing tools open (whatever
 /// the setting that copies at once says). A smaller region of it can still be drawn, and Copy, Save and Enter work as after a snip.
 pub fn revisit(id: u64, cx: &mut App) {
-    start_with(Some(id), cx);
+    start_with(Start::Reopened(id), cx);
 }
 
-fn start_with(revisit: Option<u64>, cx: &mut App) {
+fn start_with(how: Start<u64>, cx: &mut App) {
     crate::settings::reload(cx);
     let had_session = close_session(cx).is_some();
     if busy_for_start(cx) {
@@ -293,11 +320,13 @@ fn start_with(revisit: Option<u64>, cx: &mut App) {
         if settle {
             std::thread::sleep(Duration::from_millis(90));
         }
-        let captured = crate::snip::capture::capture_all();
-        let _ = tx.send(match revisit {
-            None => captured.map(|c| (c, None)).map_err(Gone::No),
-            Some(id) => captured.map_err(Gone::No).and_then(|c| lay_kept(c, id)),
-        });
+        let captured = crate::snip::capture::capture_all().map_err(Gone::No);
+        // (a snip opened again gets no last region: an early R would choose it on the old picture)
+        let _ = tx.send(captured.and_then(|c| match how {
+            Start::New => Ok((c, Start::New, crate::snip::last_region::load())),
+            Start::Again => Ok((c, Start::Again, crate::snip::last_region::load())),
+            Start::Reopened(id) => lay_kept(c, id).map(|(c, rect)| (c, Start::Reopened(rect), None)),
+        }));
     });
     if let Err(e) = spawned {
         CAPTURING.store(false, Ordering::Relaxed);
@@ -314,7 +343,7 @@ fn start_with(revisit: Option<u64>, cx: &mut App) {
         cx.update(|cx| {
             CAPTURING.store(false, Ordering::Relaxed);
             match res {
-                Some(Ok(Ok((captured, chosen)))) => begin(captured, chosen, cx),
+                Some(Ok(Ok((captured, how, last)))) => begin(captured, how, last, cx),
                 Some(Ok(Err(Gone::No(e)))) => fail(&format!("the screen could not be captured: {e}"), &[], cx),
                 Some(Ok(Err(Gone::Kept(e)))) => tell_gone(&e, cx),
                 Some(Err(_)) => fail("the capture thread ended without a picture", &[], cx),
@@ -336,7 +365,7 @@ enum Gone {
 /// Lays the kept snip `id` into the capture of the monitor under the pointer, in the middle (made smaller only when it is larger
 /// than the monitor), and gives the rectangle it covers. The window list is dropped: the windows under the picture are not there to
 /// snap to. Runs on the capture thread.
-fn lay_kept(mut c: Captured, id: u64) -> Result<(Captured, Option<Rect>), Gone> {
+fn lay_kept(mut c: Captured, id: u64) -> Result<(Captured, Rect), Gone> {
     let path = crate::snip::kept::find(id).ok_or_else(|| Gone::Kept(format!("snip {id} is no longer kept")))?;
     let picture = image::ImageReader::open(&path)
         .and_then(|r| r.with_guessed_format())
@@ -370,7 +399,7 @@ fn lay_kept(mut c: Captured, id: u64) -> Result<(Captured, Option<Rect>), Gone> 
     }
     let chosen = Rect::new(rect.left + ox as i32, rect.top + oy as i32, rect.left + (ox + pw) as i32, rect.top + (oy + ph) as i32);
     c.windows.clear();
-    Ok((c, Some(chosen)))
+    Ok((c, chosen))
 }
 
 /// A click on a Windows notification whose snip is gone: a notification says so (the user is looking there), the notice when Windows
@@ -454,9 +483,9 @@ fn hidden_popup(x: f32, y: f32, w: f32, h: f32, display: Option<DisplayId>, back
     }
 }
 
-/// The overlay over the captured screen. `chosen`: a region chosen already (a kept snip opened again): it opens with the drawing
-/// tools, and the mode toolbar is not made.
-fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
+/// The overlay over the captured screen. With a region chosen already (a kept snip opened again, which opens with the drawing tools, or
+/// the last region by its hotkey) the mode toolbar is not made. `last`: the region of the last snip, still to be checked.
+fn begin(captured: Captured, how: Start<Rect>, last: Option<LastRegion>, cx: &mut App) {
     let Captured { mut shot, monitors, windows, took } = captured;
     log::info!("snip: {} monitor(s) captured in {} ms, {} window(s) listed", monitors.len(), took.as_millis(), windows.len());
     let mut sources = Vec::with_capacity(shot.parts.len());
@@ -471,6 +500,21 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
     if sources.len() != monitors.len() {
         return fail(&format!("{} pictures for {} monitors", sources.len(), monitors.len()), &monitors, cx);
     }
+    let last = last.and_then(|l| l.usable(&monitors));
+    let reopened = matches!(how, Start::Reopened(_));
+    // (the region, and whether the drawing tools open whatever the setting says)
+    let chosen = match how {
+        Start::New => None,
+        Start::Reopened(rect) => Some((rect, true)),
+        Start::Again => last.map(|region| (region, false)),
+    };
+    // (copied at once, no window is needed: an overlay would only make the screen flash dark)
+    if let Some((region, false)) = chosen
+        && cx.try_global::<Settings>().is_some_and(|s| s.instant)
+    {
+        let keep = Some(LastRegion::of(region, &monitors));
+        return finish_items(sources, monitors, keep, region, Vec::new(), false, None, false, cx);
+    }
     let infos = crate::win::monitors::list();
     // (read before our own windows are there)
     let held_by = Some(crate::snip::place::foreground()).filter(|&w| w != 0 && !crate::snip::place::is_ours(w) && crate::snip::place::pointer_is_held());
@@ -481,7 +525,8 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
     if let Some(p) = pointer {
         model.pointer_moved(p);
     }
-    let state = cx.new(|_| State { model, sources: sources.clone(), annot: None, gif: false, toolbar_on: on, projects: None, used_up: false });
+    model.offer_last(last);
+    let state = cx.new(|_| State { model, sources: sources.clone(), annot: None, gif: false, toolbar_on: on, projects: None, used_up: false, reopened });
 
     let mut overlays = Vec::new();
     let mut placed: Vec<(isize, Rect)> = Vec::new();
@@ -527,7 +572,7 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
     // installed Escape's state is looked at instead (and the key then also reaches the other program).
     let grab = KeyGrab::start();
     if grab.is_none() {
-        log::warn!("snip: the key hook could not be installed; Escape cancels but also reaches the program underneath, and Tab and F do nothing");
+        log::warn!("snip: the key hook could not be installed; Escape cancels but also reaches the program underneath, and Tab, F and R do nothing");
     }
     let started = Instant::now();
     let fg0 = crate::snip::place::foreground();
@@ -587,6 +632,7 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
                                     return false;
                                 }
                             }
+                            Key::Again => take_last(cx),
                         }
                     }
                 }
@@ -651,8 +697,8 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
                 });
             });
         }
-        if let Some(region) = chosen {
-            cx.update(|cx| select_with(region, true, cx));
+        if let Some((region, tools)) = chosen {
+            cx.update(|cx| select_with(region, tools, cx));
         }
     })
     .detach();
@@ -728,6 +774,11 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
         Step::Full => {
             full_screen(cx);
         }
+        Step::Again => take_last(cx),
+        Step::Peek(on) => state.update(cx, |s, cx| {
+            s.model.set_peek(on);
+            cx.notify();
+        }),
         Step::Take(region) => take(region, cx),
         Step::Zoom(at, n) => annot_zoom(f32::from(n), Some((at.0 as f32, at.1 as f32)), cx),
         Step::Select(region) => select(region, cx),
@@ -894,6 +945,17 @@ fn full_screen(cx: &mut App) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+/// R and the toolbar's button: the region of the last finished snip is chosen again, when there is one for these monitors.
+pub(crate) fn take_last(cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    if state.read(cx).annot.is_some() {
+        return;
+    }
+    if let Outcome::Take(region) = state.update(cx, |s, _| s.model.last_region()) {
+        select(region, cx);
     }
 }
 
@@ -1640,15 +1702,18 @@ fn pin_annot(cx: &mut App) {
     });
     let Some((region, items, connect_steps)) = taken else { return };
     let Some(session) = close_session(cx) else { return };
-    let (sources, monitors) = {
+    let (sources, monitors, keep) = {
         let st = session.state.read(cx);
-        (st.sources.clone(), st.model.monitors().to_vec())
+        (st.sources.clone(), st.model.monitors().to_vec(), st.to_keep(region))
     };
     drop(session);
     let on = plan::notice_monitor(&region, &monitors);
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("hypersnip-pin".into()).spawn(move || {
+        if let Some(keep) = keep {
+            keep.store();
+        }
         let frame = finish::crop_annotated(&sources, region, &items, connect_steps);
         drop(sources);
         let _ = tx.send(frame);
@@ -1773,11 +1838,17 @@ fn take(region: Rect, cx: &mut App) {
 /// can pick any folder on the fly without changing the default save directory.
 fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Option<bool>, save_as: bool, cx: &mut App) {
     let Some(session) = close_session(cx) else { return };
-    let (sources, monitors) = {
+    let (sources, monitors, keep) = {
         let st = session.state.read(cx);
-        (st.sources.clone(), st.model.monitors().to_vec())
+        (st.sources.clone(), st.model.monitors().to_vec(), st.to_keep(region))
     };
     drop(session);
+    finish_items(sources, monitors, keep, region, items, connect_steps, autosave, save_as, cx);
+}
+
+/// The second half of [`take_items`], which needs no overlay. `keep`: what is stored as the last region, `None` for a snip opened again.
+#[allow(clippy::too_many_arguments)]
+fn finish_items(sources: Vec<Source>, monitors: Vec<Monitor>, keep: Option<LastRegion>, region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Option<bool>, save_as: bool, cx: &mut App) {
     let on = plan::notice_monitor(&region, &monitors);
     let mut settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
     if let Some(save) = autosave {
@@ -1788,6 +1859,9 @@ fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Opt
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("hypersnip-copy".into()).spawn(move || {
+        if let Some(keep) = keep {
+            keep.store();
+        }
         let ocr_frame = if auto_ocr {
             let parts: Vec<crate::snip::frame::Part<'_>> = sources.iter().map(Source::part).collect();
             crate::snip::frame::crop_parts(&parts, region).map(|mut frame| {
@@ -2040,12 +2114,18 @@ fn run_ocr_annot(cx: &mut App) {
     });
     let Some((region, items, connect_steps)) = taken else { return };
     let Some(session) = close_session(cx) else { return };
-    let sources = session.state.read(cx).sources.clone();
+    let (sources, keep) = {
+        let st = session.state.read(cx);
+        (st.sources.clone(), st.to_keep(region))
+    };
     drop(session);
 
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("hypersnip-ocr-crop".into()).spawn(move || {
+        if let Some(keep) = keep {
+            keep.store();
+        }
         let parts: Vec<crate::snip::frame::Part<'_>> = sources.iter().map(Source::part).collect();
         let cropped = crate::snip::frame::crop_parts(&parts, region).map(|mut frame| {
             if !crate::annot::raster::render(&mut frame, (region.left, region.top), &items, connect_steps) {

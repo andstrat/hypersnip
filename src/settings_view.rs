@@ -2,8 +2,9 @@
 //! one runs, and rustyfiles' Open button) and it edits the global [`Settings`]; every change is written to `settings.toml` a moment
 //! later, off the interface thread. With no hotkey set the program ends when this window closes (`main::settings_closed`).
 //!
-//! The hotkey is typed into: click its field and press the shortcut (Escape leaves it alone). The registration itself is the hotkey
-//! thread's (`win::hotkey_host`); this only tells `main::hotkey_changed`.
+//! A hotkey is typed into: click its field and press the shortcut (Escape leaves it alone). The registration itself is the hotkey
+//! thread's (`win::hotkey_host`); this only tells `main::hotkey_changed`, and `main::pause_hotkeys` while a field waits: the keys of a
+//! registered hotkey would start a snip and never reach the field. [`SettingsView::wait_for`] is the one place where a wait begins or ends.
 
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::glass::{Glass, Poll};
-use crate::hotkey::{self, Hotkey};
+use crate::hotkey::{self, Hotkey, Which};
 use crate::look::{self, Look};
 use crate::settings::{self, AfterSnip, Format, Project, Settings};
 use crate::snip::pattern;
@@ -34,6 +35,13 @@ impl Global for SettingsWindow {}
 /// Whether the window is open.
 pub fn is_open(cx: &App) -> bool {
     cx.has_global::<SettingsWindow>()
+}
+
+/// Draws the window again, if it is open.
+pub fn redraw(cx: &mut App) {
+    if let Some(w) = cx.try_global::<SettingsWindow>().map(|w| w.0) {
+        let _ = w.update(cx, |_, _, cx| cx.notify());
+    }
 }
 
 /// The seconds the delay row offers.
@@ -98,9 +106,14 @@ pub struct SettingsView {
     number: u32,
     /// `Pictures\Screenshots`, for the preview of an empty save folder (the shell is asked off the interface thread).
     pictures: Option<std::path::PathBuf>,
-    /// The hotkey field is waiting for the shortcut.
-    capturing: bool,
-    focus: FocusHandle,
+    /// The hotkey field that is waiting for its shortcut; changed by [`Self::wait_for`] alone.
+    capturing: Option<Which>,
+    /// Counts the waits, so that the polling of one that is over does not go on in the next.
+    wait_gen: u64,
+    /// The keys pressed last are the other hotkey's: the waiting field says so.
+    in_use: bool,
+    /// One for each field, in the order of [`Which::ALL`].
+    focus: [FocusHandle; 2],
     /// Counts changes, so that only the last of a burst is written.
     save_gen: u64,
     /// HyperGlass behind the window when rustyfiles' backdrop is HyperGlass, as rustyfiles' and HyperTask's windows have it: Mica while
@@ -167,8 +180,25 @@ impl SettingsView {
             this.sync_glass(window, cx);
             this.apply_look(window, cx);
         }));
+        // a wait for a shortcut ends when the user turns to another program, or to another field (which may keep the click to itself)
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.wait_for(None, cx);
+            }
+        }));
+        let focus = Which::ALL.map(|_| cx.focus_handle());
+        for which in Which::ALL {
+            subs.push(cx.on_blur(&focus[which as usize], window, move |this, _, cx| {
+                if this.capturing == Some(which) {
+                    this.wait_for(None, cx);
+                }
+            }));
+        }
         // the window closing is the end of the program when there is no hotkey to hold
-        cx.on_release(|_, cx| {
+        cx.on_release(|this, cx| {
+            if this.capturing.is_some() {
+                crate::pause_hotkeys(false, cx);
+            }
             cx.remove_global::<SettingsWindow>();
             crate::settings_closed(cx);
         })
@@ -185,7 +215,7 @@ impl SettingsView {
             }
         })
         .detach();
-        let mut view = SettingsView { projects: Vec::new(), checked: Vec::new(), missing: Vec::new(), new_project, project_note: None, picking: false, folder, pattern, number: 1, pictures: None, capturing: false, focus: cx.focus_handle(), save_gen: 0, glass: Glass::default(), glass_wanted: false, glass_applied: false, _subs: subs };
+        let mut view = SettingsView { projects: Vec::new(), checked: Vec::new(), missing: Vec::new(), new_project, project_note: None, picking: false, folder, pattern, number: 1, pictures: None, capturing: None, wait_gen: 0, in_use: false, focus, save_gen: 0, glass: Glass::default(), glass_wanted: false, glass_applied: false, _subs: subs };
         view.start_glass(hwnd, look.glass, look.palette.dark, window, cx);
         view.sync_projects(window, cx);
         view
@@ -552,35 +582,57 @@ impl SettingsView {
         .detach();
     }
 
+    /// Every change of what waits for a shortcut: a field, or none any more. Meanwhile no hotkey is held.
+    fn wait_for(&mut self, which: Option<Which>, cx: &mut Context<Self>) {
+        if self.capturing == which {
+            return;
+        }
+        if self.capturing.is_some() != which.is_some() {
+            crate::pause_hotkeys(which.is_some(), cx);
+        }
+        self.capturing = which;
+        self.in_use = false;
+        cx.notify();
+    }
+
+    /// The waiting field got `hotkey`.
     fn apply_captured(&mut self, hotkey: Hotkey, cx: &mut Context<Self>) {
+        let Some(which) = self.capturing else { return };
         let text = hotkey.text();
         // (a letter alone would take that letter away from typing: it is not a hotkey, and the field keeps waiting)
         if Hotkey::parse(&text).is_none() {
             return;
         }
-        self.capturing = false;
-        self.change(cx, |s| s.hotkey = text);
+        let hotkeys = cx.global::<Settings>().hotkeys();
+        if Which::ALL.into_iter().any(|w| w != which && hotkeys[w as usize] == Some(hotkey)) {
+            self.in_use = true;
+            cx.notify();
+            return;
+        }
+        self.change(cx, |s| *s.hotkey_text_mut(which) = text);
+        self.wait_for(None, cx);
         crate::hotkey_changed(cx);
     }
 
-    fn start_capturing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.capturing = true;
-        self.focus.focus(window, cx);
+    fn start_capturing(&mut self, which: Which, window: &mut Window, cx: &mut Context<Self>) {
+        self.wait_for(Some(which), cx);
+        self.focus[which as usize].focus(window, cx);
         hotkey_host::clear_polled_keys();
-        cx.notify();
+        self.wait_gen += 1;
+        let wait = self.wait_gen;
         // GPUI on Windows does not emit KeyDownEvent for PrintScreen, ScrollLock, or Pause, so poll them while capturing.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(30)).await;
                 let keep_going = this.update(cx, |this, cx| {
-                    if !this.capturing {
-                        return false;
-                    }
-                    if let Some(hotkey) = hotkey_host::poll_hotkey() {
+                    let waiting = |t: &Self| t.capturing.is_some() && t.wait_gen == wait;
+                    if waiting(this)
+                        && let Some(hotkey) = hotkey_host::poll_hotkey()
+                    {
                         this.apply_captured(hotkey, cx);
-                        return false;
                     }
-                    true
+                    // (keys that were refused leave the field waiting)
+                    waiting(this)
                 });
                 if !matches!(keep_going, Ok(true)) {
                     break;
@@ -590,15 +642,84 @@ impl SettingsView {
         .detach();
     }
 
+    fn clear_hotkey(&mut self, which: Which, cx: &mut Context<Self>) {
+        self.change(cx, |s| s.hotkey_text_mut(which).clear());
+        // (starting with Windows is for holding a hotkey: with none left, the entry goes too)
+        let s = cx.global::<Settings>();
+        if s.start_with_windows && !s.any_hotkey() {
+            self.set_autostart(false, cx);
+        }
+        crate::hotkey_changed(cx);
+    }
+
+    /// The row of a hotkey: its field and, as they apply, Print Screen, Windows' own setting for that key, and Clear.
+    fn hotkey_row(&self, which: Which, s: &Settings, look: &Look, cx: &mut Context<Self>) -> Div {
+        let ix = which as usize;
+        let text = s.hotkey_text(which);
+        let waiting = self.capturing == Some(which);
+        let print_screen = Hotkey::parse(text).is_some_and(|h| h.vk == hotkey::VK_SNAPSHOT);
+        let label: SharedString = if waiting {
+            text::hotkey_prompt().into()
+        } else if text.is_empty() {
+            text::hotkey_none().into()
+        } else {
+            text.to_string().into()
+        };
+        let field = h_flex()
+            .gap(px(6.))
+            .items_center()
+            .child(
+                chip(("hotkey", ix), label, waiting, look)
+                    .track_focus(&self.focus[ix])
+                    .min_w(px(120.))
+                    .justify_center()
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_pressed(ev, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.start_capturing(which, window, cx))),
+            )
+            // Print Screen reaches the field only through polling (Windows hands programs only its release): the button picks it too
+            .when(waiting, |d| {
+                d.child(
+                    chip(("hotkey-prtsc", ix), text::print_screen(), false, look)
+                        // (the window's own mouse-down ends the wait, which would take this button away before its click)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_captured(Hotkey { mods: 0, vk: hotkey::VK_SNAPSHOT }, cx))),
+                )
+            })
+            .when(print_screen && !waiting, |d| {
+                d.child(chip(("hotkey-winsetting", ix), text::windows_setting(), false, look).on_click(cx.listener(|_, _, _, cx| {
+                    cx.open_url("ms-settings:easeofaccess-keyboard");
+                })))
+            })
+            .when(!text.is_empty() && !waiting, |d| {
+                d.child(chip(("hotkey-clear", ix), text::clear(), false, look).on_click(cx.listener(move |this, _, _, cx| this.clear_hotkey(which, cx))))
+            });
+        let hint = if waiting && self.in_use {
+            text::hotkey_in_use()
+        } else if self.capturing.is_none() && crate::hotkey_taken_elsewhere(which, cx) {
+            text::hotkey_taken()
+        } else if print_screen && !waiting {
+            text::hotkey_print_screen_hint()
+        } else {
+            match which {
+                Which::Snip => text::hotkey_hint(),
+                Which::Again => text::repeat_hotkey_hint(),
+            }
+        };
+        let name = match which {
+            Which::Snip => text::hotkey(),
+            Which::Again => text::repeat_hotkey(),
+        };
+        row(name, Some(hint), look, field)
+    }
+
     fn key_pressed(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.capturing {
+        if self.capturing.is_none() {
             return;
         }
         cx.stop_propagation();
         let k = &ev.keystroke;
         if k.key == "escape" {
-            self.capturing = false;
-            cx.notify();
+            self.wait_for(None, cx);
             return;
         }
         let Some(vk) = hotkey::vk_from_key_name(&k.key) else { return };
@@ -691,7 +812,6 @@ impl Render for SettingsView {
         let look = self.painted_look(cx);
         let p = look.palette;
         let s = cx.global::<Settings>().clone();
-        let registered = crate::hotkey_registered(cx);
 
         let formats = h_flex().flex_wrap().justify_end().gap(px(6.)).children(Format::ALL.into_iter().map(|f| {
             chip(("format", f as usize), f.label(), s.format == f, &look).on_click(cx.listener(move |this, _, _, cx| this.change(cx, |s| s.format = f)))
@@ -705,56 +825,6 @@ impl Render for SettingsView {
             }))
         };
         let quality = h_flex().gap(px(6.)).items_center().child(step("q-down", "−", -5)).child(div().w(px(34.)).flex().justify_center().child(s.quality.to_string())).child(step("q-up", "+", 5));
-
-        let hotkey_label: SharedString = if self.capturing {
-            text::hotkey_prompt().into()
-        } else if s.hotkey.is_empty() {
-            text::hotkey_none().into()
-        } else {
-            s.hotkey.clone().into()
-        };
-        let capturing = self.capturing;
-        let print_screen = Hotkey::parse(&s.hotkey).is_some_and(|h| h.vk == hotkey::VK_SNAPSHOT);
-        let focus = self.focus.clone();
-        let hotkey_field = h_flex()
-            .gap(px(6.))
-            .items_center()
-            .child(
-                chip("hotkey", hotkey_label, capturing, &look)
-                    .track_focus(&focus)
-                    .min_w(px(120.))
-                    .justify_center()
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_pressed(ev, cx)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.start_capturing(window, cx);
-                    })),
-            )
-            // Print Screen reaches the field only through polling (Windows hands programs only its release): the button picks it too
-            .when(capturing, |d| {
-                d.child(chip("hotkey-prtsc", text::print_screen(), false, &look)
-                    // (the window's own mouse-down ends the wait, which would take this button away before its click)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                    this.capturing = false;
-                    this.change(cx, |s| s.hotkey = Hotkey { mods: 0, vk: hotkey::VK_SNAPSHOT }.text());
-                    crate::hotkey_changed(cx);
-                })))
-            })
-            .when(print_screen && !capturing, |d| {
-                d.child(chip("hotkey-winsetting", text::windows_setting(), false, &look).on_click(cx.listener(|_, _, _, cx| {
-                    cx.open_url("ms-settings:easeofaccess-keyboard");
-                })))
-            })
-            .when(!s.hotkey.is_empty() && !capturing, |d| {
-                d.child(chip("hotkey-clear", text::clear(), false, &look).on_click(cx.listener(|this, _, _, cx| {
-                    this.change(cx, |s| s.hotkey.clear());
-                    // (starting with Windows is for holding a hotkey: with none, the entry goes too)
-                    if cx.global::<Settings>().start_with_windows {
-                        this.set_autostart(false, cx);
-                    }
-                    crate::hotkey_changed(cx);
-                })))
-            });
 
         let delays = h_flex().flex_wrap().justify_end().gap(px(6.)).children(DELAYS.into_iter().map(|n| {
             chip(("delay", n as usize), text::seconds(n), false, &look).on_click(cx.listener(move |_, _, window, cx| {
@@ -860,20 +930,10 @@ impl Render for SettingsView {
                         &look,
                         switch("copy_file", s.copy_file, &look, cx, |this, cx| this.change(cx, |s| s.copy_file = !s.copy_file)),
                     ))
-                    .child(row(
-                        text::hotkey(),
-                        Some(if !s.hotkey.is_empty() && !registered && !capturing {
-                            text::hotkey_taken()
-                        } else if print_screen && !capturing {
-                            text::hotkey_print_screen_hint()
-                        } else {
-                            text::hotkey_hint()
-                        }),
-                        &look,
-                        hotkey_field,
-                    ))
-                    // (starting with Windows is for holding the hotkey: with none there is nothing to start)
-                    .when(!s.hotkey.is_empty(), |d| {
+                    .child(self.hotkey_row(Which::Snip, &s, &look, cx))
+                    .child(self.hotkey_row(Which::Again, &s, &look, cx))
+                    // (starting with Windows is for holding a hotkey: with none there is nothing to start)
+                    .when(s.any_hotkey(), |d| {
                         d.child(row(
                             text::autostart(),
                             Some(text::autostart_hint()),
@@ -888,10 +948,7 @@ impl Render for SettingsView {
             )
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 // a click elsewhere ends the wait for a shortcut
-                if this.capturing {
-                    this.capturing = false;
-                    cx.notify();
-                }
+                this.wait_for(None, cx);
             }))
     }
 }

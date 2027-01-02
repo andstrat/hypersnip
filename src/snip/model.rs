@@ -44,12 +44,16 @@ pub struct Model {
     drag_from: Option<Pt>,
     /// In the region mode the window under the pointer is outlined, and a click without a drag takes it (Tab turns it off).
     snap: bool,
+    /// The region of the last finished snip, when it can be taken again on these monitors.
+    last: Option<Rect>,
+    /// The pointer is on the toolbar's button for it: it is shown.
+    peek: bool,
 }
 
 impl Model {
     pub fn new(monitors: Vec<Monitor>, windows: Vec<Win>) -> Model {
         let limit = geom::virtual_screen(&monitors);
-        Model { mode: Mode::Region, monitors, windows, limit, pointer: None, drag_from: None, snap: true }
+        Model { mode: Mode::Region, monitors, windows, limit, pointer: None, drag_from: None, snap: true, last: None, peek: false }
     }
 
     pub fn mode(&self) -> Mode {
@@ -70,8 +74,30 @@ impl Model {
         self.drag_from = None;
     }
 
+    /// The pointer is on the picture at `p`, so it is not on the toolbar's button for the last region: its preview ends, also when the
+    /// toolbar's window has missed the pointer leaving it.
     pub fn pointer_moved(&mut self, p: Pt) {
         self.pointer = Some(p);
+        self.peek = false;
+    }
+
+    /// The region R and the toolbar's button take ([`Self::last_region`]): one that fits these monitors, or none.
+    pub fn offer_last(&mut self, region: Option<Rect>) {
+        self.last = region;
+    }
+
+    pub fn has_last(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// The pointer came onto the toolbar's button for the last region, or left it.
+    pub fn set_peek(&mut self, on: bool) {
+        self.peek = on && self.last.is_some();
+    }
+
+    /// The last region while it is only shown: nothing is chosen by that.
+    pub fn peeking(&self) -> Option<Rect> {
+        self.last.filter(|_| self.peek && !self.dragging())
     }
 
     /// The left button went down at `p`.
@@ -121,9 +147,12 @@ impl Model {
         geom::nearest_monitor(p, &self.monitors).map(|i| self.monitors[i].rect)
     }
 
-    /// The rectangle that is drawn undimmed now (and whose size is printed): the dragged region, the window or the monitor under the
+    /// The rectangle that is drawn undimmed now (and whose size is printed): the last region while it is previewed, the dragged region, the window or the monitor under the
     /// pointer. `None` when there is none (the pointer has not moved yet, no window is under it, a drag that is still a click).
     pub fn highlight(&self) -> Option<Rect> {
+        if let Some(last) = self.peeking() {
+            return Some(last);
+        }
         let p = self.pointer?;
         match self.mode {
             Mode::Region => match self.drag_from {
@@ -170,6 +199,13 @@ impl Model {
             None => self.monitors.first().map(|m| m.rect),
         };
         rect.map_or(Outcome::Pending, Outcome::Take)
+    }
+
+    /// R and the toolbar's button: the region of the last snip, in every mode. Without one nothing happens, and a drag goes on.
+    pub fn last_region(&mut self) -> Outcome {
+        let Some(region) = self.last else { return Outcome::Pending };
+        self.drag_from = None;
+        Outcome::Take(region)
     }
 
     /// The size printed next to the highlight, in pixels.
@@ -389,6 +425,75 @@ mod tests {
         m.press((10, 10));
         m.toggle_snap();
         assert!(!m.dragging());
+    }
+
+    const LAST: Rect = Rect::new(-900, 100, -100, 600);
+
+    fn with_last() -> Model {
+        let mut m = model();
+        m.offer_last(Some(LAST));
+        m
+    }
+
+    #[test]
+    fn r_takes_the_last_region_in_every_mode_and_drops_a_drag() {
+        for mode in [Mode::Region, Mode::Window, Mode::Screen] {
+            let mut m = with_last();
+            m.set_mode(mode);
+            assert_eq!(m.last_region(), Outcome::Take(LAST), "{mode:?}, no pointer yet");
+            m.pointer_moved((700, 400));
+            assert_eq!(m.last_region(), Outcome::Take(LAST), "{mode:?}, over a window");
+        }
+        let mut m = with_last();
+        m.press((10, 10));
+        m.pointer_moved((300, 300));
+        assert_eq!(m.last_region(), Outcome::Take(LAST));
+        assert!(!m.dragging());
+    }
+
+    #[test]
+    fn r_without_a_last_region_does_nothing_and_a_drag_goes_on() {
+        let mut m = model();
+        assert_eq!(m.last_region(), Outcome::Pending);
+        m.press((10, 10));
+        m.pointer_moved((300, 300));
+        assert_eq!(m.last_region(), Outcome::Pending);
+        assert_eq!(m.release((300, 300)), Outcome::Take(Rect::new(10, 10, 300, 300)));
+    }
+
+    #[test]
+    fn pointing_at_the_button_shows_the_last_region_in_every_mode_until_the_pointer_is_on_the_picture() {
+        for mode in [Mode::Region, Mode::Window, Mode::Screen] {
+            let mut m = with_last();
+            m.set_mode(mode);
+            assert_eq!(m.highlight(), None, "nothing marks it without pointing");
+            m.set_peek(true);
+            assert_eq!(m.highlight(), Some(LAST), "{mode:?}, the pointer has not moved yet");
+            assert_eq!(m.size_label(), Some((800, 500)));
+            m.set_peek(false);
+            assert_eq!(m.highlight(), None);
+            m.pointer_moved((700, 400));
+            let under = m.highlight();
+            assert!(under.is_some_and(|r| r != LAST));
+            m.set_peek(true);
+            assert_eq!(m.highlight(), Some(LAST), "{mode:?}, over a window");
+            m.pointer_moved((701, 400));
+            assert_eq!((m.highlight(), m.peeking()), (under, None), "the picture hears the pointer: the preview is over");
+        }
+    }
+
+    #[test]
+    fn the_preview_waits_for_a_drag_and_needs_a_region() {
+        let mut m = with_last();
+        m.press((10, 10));
+        m.pointer_moved((300, 300));
+        m.set_peek(true);
+        assert_eq!(m.highlight(), Some(Rect::new(10, 10, 300, 300)), "the dragged region stays");
+        let mut none = model();
+        none.pointer_moved((700, 400));
+        let before = none.highlight();
+        none.set_peek(true);
+        assert_eq!((none.highlight(), none.peeking()), (before, None));
     }
 
     #[test]

@@ -1,10 +1,10 @@
-//! The keys of the snip overlay (Escape, Tab, F, the arrows), taken away from the program under it.
+//! The keys of the snip overlay (Escape, Tab, F, R, the arrows), taken away from the program under it.
 //!
 //! The overlay's windows never take the keyboard (see `place.rs`), so the program the user was in still has it. Reading a key from the
 //! keyboard's state only OBSERVES it: the same Escape would also cancel the dialog, abandon the rename or leave the full-screen video
-//! underneath, and a Tab would move that program's focus. So while an overlay is up this holds a low-level keyboard hook for SEVEN
-//! keys. It reports a fresh press of a plain Escape (cancel), Tab (snap to windows on or off) or F (the whole screen) to the snip, it
-//! counts the four arrows (with or without Shift) as steps of the pointer, repeats included, and it swallows each press (and its
+//! underneath, and a Tab would move that program's focus. So while an overlay is up this holds a low-level keyboard hook for EIGHT
+//! keys. It reports a fresh press of a plain Escape (cancel), Tab (snap to windows on or off), F (the whole screen) or R (the
+//! last region again) to the snip, it counts the four arrows (with or without Shift) as steps of the pointer, repeats included, and it swallows each press (and its
 //! repeats and its release) so that nobody else sees it. Every other key, and these keys with Ctrl, Alt or a Windows key down (Alt+Tab
 //! is the system's), pass untouched; nothing is recorded.
 //!
@@ -30,8 +30,8 @@
 //! * A dead key gives its sign, not yet its letter: the sign waits here and is put together with the next character (the layout's
 //!   own dead-key state is not touched, so the program underneath is not affected). Input methods are not supported.
 //! * A key that was already down when the session began is not ours (it passes, with its repeats) until seen up once, the same rule as
-//!   the three keys above; and only a key whose press was taken has its release taken. A key the choosing grab still holds (F,
-//!   which also chose the whole screen) is down although the system does not say so: its repeats and release stay taken and do
+//!   the keys above; and only a key whose press was taken has its release taken. A key the choosing grab still holds (F or R,
+//!   which also chose the region) is down although the system does not say so: its repeats and release stay taken and do
 //!   nothing, as the program underneath never saw the press.
 //! * The characters are made on the hook's own thread, from the keys' state at that moment, and nothing is recorded: the queue holds
 //!   the keys of the session (at most 128 unread) and is emptied by the session's own timer.
@@ -66,7 +66,10 @@ pub enum Key {
     Tab,
     /// The whole screen (F).
     Full,
-    /// The arrows move the pointer while a region is chosen. Unlike the three above they repeat, and are counted by [`take_steps`].
+    /// The region of the last snip again (R). Taken also when there is none: the hook does not know, and the program underneath must
+    /// not get an "r" typed into it.
+    Again,
+    /// The arrows move the pointer while a region is chosen. Unlike the four above they repeat, and are counted by [`take_steps`].
     Left,
     Up,
     Right,
@@ -74,13 +77,14 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 7] = [Key::Escape, Key::Tab, Key::Full, Key::Left, Key::Up, Key::Right, Key::Down];
+    pub const ALL: [Key; 8] = [Key::Escape, Key::Tab, Key::Full, Key::Again, Key::Left, Key::Up, Key::Right, Key::Down];
 
     fn vk(self) -> u32 {
         match self {
             Key::Escape => u32::from(VK_ESCAPE.0),
             Key::Tab => 0x09,
             Key::Full => 0x46,
+            Key::Again => 0x52,
             Key::Left => 0x25,
             Key::Up => 0x26,
             Key::Right => 0x27,
@@ -150,7 +154,7 @@ impl KeyState {
     }
 }
 
-type States = [KeyState; 7];
+type States = [KeyState; 8];
 
 static STATE: Mutex<Option<States>> = Mutex::new(None);
 /// One bit per key (by [`Key::index`]) pressed since the last [`take_pressed`].
@@ -576,7 +580,7 @@ pub struct KeyGrab {
 
 impl KeyGrab {
     /// INSTALLS A SYSTEM-WIDE KEYBOARD HOOK for the keys of [`Key`]. `None` when it could not be installed (the snip then looks at the
-    /// keyboard's state for Escape, which also reaches the program underneath, and has no Tab or F) or when one is already running.
+    /// keyboard's state for Escape, which also reaches the program underneath, and has no Tab, F or R) or when one is already running.
     pub fn start() -> Option<KeyGrab> {
         if ACTIVE.swap(true, Ordering::AcqRel) {
             return None;
@@ -719,7 +723,7 @@ mod tests {
     }
 
     fn fresh() -> States {
-        [KeyState::new(false); 7]
+        [KeyState::new(false); 8]
     }
 
     #[test]
@@ -873,6 +877,28 @@ mod tests {
         assert!(k.events.is_empty(), "and it picks no tool");
         assert!(k.on_key(false, 0x46, true, plain(), Typed::default));
         assert_eq!(k.events.len(), 1, "the next press is a key like any other");
+    }
+
+    #[test]
+    fn r_is_reported_once_passes_in_a_chord_and_picks_no_tool_while_it_is_still_held() {
+        let mut s = fresh();
+        let r = Key::Again.vk();
+        assert_eq!(r, 0x52);
+        assert_eq!(handle(&mut s, WM_KEYDOWN, r, 0, false).1, PASS, "Ctrl+R and Win+R are the system's or the program's");
+        assert_eq!(handle(&mut s, WM_SYSKEYDOWN, r, LLKHF_ALTDOWN.0, true).1, PASS, "and so is Alt+R");
+        assert_eq!(handle(&mut s, WM_KEYDOWN, r, 0, true), (Some(Key::Again), Verdict { swallow: true, press: true }));
+        assert_eq!(handle(&mut s, WM_KEYDOWN, r, 0, true).1, Verdict { swallow: true, press: false });
+        // the drawing tools open with the key still down
+        let mut k = AnnotKeys::new(|_| false);
+        for (key, state) in Key::ALL.into_iter().zip(s) {
+            if state.held_by_grab() {
+                k.hold(key.vk());
+            }
+        }
+        assert!(k.on_key(false, r, true, plain(), Typed::default) && k.on_key(false, r, false, plain(), Typed::default));
+        assert!(k.events.is_empty(), "neither its repeat nor its release is the rectangle tool");
+        assert!(k.on_key(false, r, true, plain(), Typed::default));
+        assert_eq!(k.events.len(), 1, "a new press is");
     }
 
     #[test]

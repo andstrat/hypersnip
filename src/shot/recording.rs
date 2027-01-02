@@ -247,7 +247,10 @@ pub(super) fn start(region: Rect, cx: &mut App) {
     // (the work is counted before the session goes, or a `--snip` process would end in between)
     super::work_begin();
     let Some(session) = super::close_session(cx) else { return super::work_end(cx) };
-    let monitors = session.state.read(cx).model.monitors().to_vec();
+    let (monitors, keep) = {
+        let st = session.state.read(cx);
+        (st.model.monitors().to_vec(), st.to_keep(region))
+    };
     drop(session);
     let settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
     let seconds = settings.gif_seconds.clamp(gif::MIN_SECONDS, gif::MAX_SECONDS);
@@ -283,6 +286,9 @@ pub(super) fn start(region: Rect, cx: &mut App) {
         cx.background_executor().timer(Duration::from_millis(250)).await;
         let (tx, rx) = futures::channel::oneshot::channel();
         let spawned = std::thread::Builder::new().name("hypersnip-gif".into()).spawn(move || {
+            if let Some(keep) = keep {
+                keep.store();
+            }
             let _ = tx.send(record_and_keep(region, seconds, progress, &settings));
         });
         let result = match spawned {

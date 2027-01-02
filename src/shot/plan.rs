@@ -13,11 +13,11 @@ use crate::snip::save::SaveError;
 /// The toolbar's height, logical px. Its width is [`toolbar_width`]: what its parts take, with no room left over.
 pub const TOOLBAR_H: f32 = 52.0;
 /// The toolbar without its three labels, logical px, as `toolbar.rs` lays it out: 10 in front, the logo 24, then eight gaps of 6 between
-/// the logo, the track, the line, the GIF switch, its length (52), the tools button, the settings button and the close button (36 each),
-/// the line 1 with 4 on each side,
+/// the logo, the track, the button for the last region, the line, the GIF switch, its length (52), the tools button, the settings button
+/// and the close button (the five buttons 36 each), the line 1 with 4 on each side,
 /// 7 at the end; the track 1 + 3 inside its border on each side, 2 between the modes, and each mode 12 + 16 (icon) + 7 + 12 around its
 /// label and its own border of 1 on each side (left out, the bar came out 6 px narrow and the close button was cut at the edge).
-pub const TOOLBAR_FIXED: f32 = 10.0 + 24.0 + 6.0 * 7.0 + 9.0 + 4.0 * 36.0 + 52.0 + 7.0 + (2.0 * 4.0 + 2.0 * 2.0) + 3.0 * (12.0 + 16.0 + 7.0 + 12.0 + 2.0);
+pub const TOOLBAR_FIXED: f32 = 10.0 + 24.0 + 6.0 * 8.0 + 9.0 + 5.0 * 36.0 + 52.0 + 7.0 + (2.0 * 4.0 + 2.0 * 2.0) + 3.0 * (12.0 + 16.0 + 7.0 + 12.0 + 2.0);
 
 /// The project button, logical px: one width whatever the name, so that the toolbar keeps its size when the project changes.
 pub const PROJECT_BUTTON_W: f32 = 164.0;

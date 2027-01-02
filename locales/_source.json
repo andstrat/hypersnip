@@ -36,6 +36,18 @@
   "en": "Click a screen. F takes the screen under the pointer"
  },
  {
+  "id": "09df6438",
+  "key": "Take the last region again (R)",
+  "tr": "Take the last region again (R)",
+  "en": "Take the last region again (R)"
+ },
+ {
+  "id": "11709720",
+  "key": "No earlier region fits these monitors",
+  "tr": "No earlier region fits these monitors",
+  "en": "No earlier region fits these monitors"
+ },
+ {
   "id": "cd86acc3",
   "key": "Close",
   "tr": "Close",
@@ -2026,6 +2038,24 @@
   "key": "Hotkey",
   "tr": "Hotkey",
   "en": "Hotkey"
+ },
+ {
+  "id": "a488a463",
+  "key": "Hotkey for the last region",
+  "tr": "Hotkey for the last region",
+  "en": "Hotkey for the last region"
+ },
+ {
+  "id": "fb1cbb21",
+  "key": "Takes the region of the last snip again in a new picture of the screen, without choosing it. When there is no such region or its monitor is gone, a normal snip starts. hypersnip keeps running to hold this one too",
+  "tr": "Takes the region of the last snip again in a new picture of the screen, without choosing it. When there is no such region or its monitor is gone, a normal snip starts. hypersnip keeps running to hold this one too",
+  "en": "Takes the region of the last snip again in a new picture of the screen, without choosing it. When there is no such region or its monitor is gone, a normal snip starts. hypersnip keeps running to hold this one too"
+ },
+ {
+  "id": "0c46babc",
+  "key": "The other hotkey has this shortcut. Press another one",
+  "tr": "The other hotkey has this shortcut. Press another one",
+  "en": "The other hotkey has this shortcut. Press another one"
  },
  {
   "id": "304ff7fb",

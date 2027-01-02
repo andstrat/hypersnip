@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::Global;
 
+use crate::hotkey::{Hotkey, Which};
 use crate::snip::pattern;
 use crate::snip::save::{LocalTime, SaveError};
 
@@ -151,6 +152,8 @@ pub struct Settings {
     pub copy_file: bool,
     /// The global hotkey as `hotkey::Hotkey::text` writes it; empty is none.
     pub hotkey: String,
+    /// The hotkey that takes the region of the last snip again, written the same way; empty (the default) is none.
+    pub repeat_hotkey: String,
     /// Remembered for the settings window; the registry's `Run` value is what really starts it (`win::autostart`).
     pub start_with_windows: bool,
     pub after_snip: AfterSnip,
@@ -192,6 +195,7 @@ impl Default for Settings {
             quality: DEFAULT_QUALITY,
             copy_file: false,
             hotkey: String::new(),
+            repeat_hotkey: String::new(),
             start_with_windows: false,
             after_snip: AfterSnip::Notice,
             sound: true,
@@ -251,6 +255,13 @@ impl Settings {
                 s.hotkey = v.trim().to_string();
             }
         }
+        if let Some(v) = table.get("repeat_hotkey").and_then(|v| v.as_str()) {
+            // (the same keys twice: the snip hotkey has them, as Windows would refuse the second one anyway)
+            let keys = Hotkey::parse(v);
+            if keys.is_some() && keys != Hotkey::parse(&s.hotkey) {
+                s.repeat_hotkey = v.trim().to_string();
+            }
+        }
         if let Some(v) = table.get("start_with_windows").and_then(|v| v.as_bool()) {
             s.start_with_windows = v;
         }
@@ -305,6 +316,7 @@ impl Settings {
         t.insert("quality".into(), i64::from(self.quality).into());
         t.insert("copy_file".into(), self.copy_file.into());
         t.insert("hotkey".into(), self.hotkey.clone().into());
+        t.insert("repeat_hotkey".into(), self.repeat_hotkey.clone().into());
         t.insert("start_with_windows".into(), self.start_with_windows.into());
         t.insert("after_snip".into(), self.after_snip.code().into());
         t.insert("sound".into(), self.sound.into());
@@ -319,6 +331,30 @@ impl Settings {
             t.insert("active_project".into(), self.active_project.clone().into());
         }
         t.to_string()
+    }
+
+    pub fn hotkey_text(&self, which: Which) -> &str {
+        match which {
+            Which::Snip => &self.hotkey,
+            Which::Again => &self.repeat_hotkey,
+        }
+    }
+
+    pub fn hotkey_text_mut(&mut self, which: Which) -> &mut String {
+        match which {
+            Which::Snip => &mut self.hotkey,
+            Which::Again => &mut self.repeat_hotkey,
+        }
+    }
+
+    /// The hotkeys as Windows is asked for them.
+    pub fn hotkeys(&self) -> [Option<Hotkey>; 2] {
+        Which::ALL.map(|w| Hotkey::parse(self.hotkey_text(w)))
+    }
+
+    /// Whether there is a hotkey to hold, whichever: the process then stays without a window, and "Start with Windows" has a purpose.
+    pub fn any_hotkey(&self) -> bool {
+        self.hotkeys().iter().any(Option::is_some)
     }
 
     /// The project saved files go to, if one is active.
@@ -417,6 +453,12 @@ fn config_dir_from(override_dir: Option<std::ffi::OsString>, appdata: Option<std
         Some(d) => Some(PathBuf::from(d)),
         None => appdata.filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("hypersnip")),
     }
+}
+
+/// The folder for what stays on this computer, as `%APPDATA%` may roam. `HYPERSNIP_CONFIG_DIR` takes it along, so that a test run keeps
+/// to its own folder.
+pub fn local_dir() -> Option<PathBuf> {
+    config_dir_from(std::env::var_os("HYPERSNIP_CONFIG_DIR"), std::env::var_os("LOCALAPPDATA"))
 }
 
 fn file() -> Option<PathBuf> {
@@ -633,6 +675,7 @@ mod tests {
         let s = Settings::default();
         assert!(!s.autosave && !s.open_after_save && !s.instant && !s.snip_loupe && !s.copy_file && !s.start_with_windows && !s.pin_borderless);
         assert!(s.sound, "the snip sound is on until turned off, as in rustyfiles' built-in snip");
+        assert!(s.repeat_hotkey.is_empty() && !s.any_hotkey());
         assert!(s.hotkey.is_empty() && s.save_dir.is_empty());
         assert_eq!((s.format, s.quality), (Format::Png, 90));
         assert_eq!(Settings::parse("").unwrap(), s);
@@ -640,7 +683,7 @@ mod tests {
 
     #[test]
     fn it_round_trips() {
-        let s = Settings { save_dir: r"D:\shots".into(), sub_folder_on: true, sub_folder: r"%y\%mo".into(), last_save_as_dir: r"E:\other".into(), autosave: true, open_after_save: true, instant: true, snip_loupe: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true, markdown: true, projects: vec![project("Website", r"D:\web\shots"), project("Kiosk", r"\\nas\kiosk")], active_project: "Kiosk".into() };
+        let s = Settings { save_dir: r"D:\shots".into(), sub_folder_on: true, sub_folder: r"%y\%mo".into(), last_save_as_dir: r"E:\other".into(), autosave: true, open_after_save: true, instant: true, snip_loupe: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), repeat_hotkey: "Ctrl+Alt+R".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true, markdown: true, projects: vec![project("Website", r"D:\web\shots"), project("Kiosk", r"\\nas\kiosk")], active_project: "Kiosk".into() };
         assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
     }
 
@@ -657,6 +700,28 @@ mod tests {
         assert_eq!(Settings::parse("after_snip = \"Nothing\"").unwrap().after_snip, AfterSnip::Nothing);
         assert_eq!(Settings::parse("gif_seconds = 99").unwrap().gif_seconds, 30, "a GIF is held to half a minute");
         assert_eq!(Settings::parse("gif_seconds = 0").unwrap().gif_seconds, 1);
+    }
+
+    #[test]
+    fn the_second_hotkey_must_parse_and_differ_from_the_first() {
+        let read = |text: &str| {
+            let s = Settings::parse(text).unwrap();
+            (s.hotkey, s.repeat_hotkey)
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(read("repeat_hotkey = \"Shift+R\""), pair("", ""));
+        assert_eq!(read("repeat_hotkey = \" Ctrl+Alt+R \""), pair("", "Ctrl+Alt+R"));
+        assert_eq!(read("hotkey = \"Ctrl+Alt+S\"\nrepeat_hotkey = \"alt+control+s\""), pair("Ctrl+Alt+S", ""), "the same keys, written another way");
+        assert_eq!(read("hotkey = \"S\"\nrepeat_hotkey = \"F9\""), pair("", "F9"));
+    }
+
+    #[test]
+    fn either_hotkey_is_a_hotkey_to_hold() {
+        for (snip, again, any) in [("", "", false), ("F8", "", true), ("", "F9", true), ("F8", "F9", true)] {
+            let s = Settings { hotkey: snip.into(), repeat_hotkey: again.into(), ..Settings::default() };
+            assert_eq!(s.any_hotkey(), any, "{snip:?} {again:?}");
+            assert_eq!(s.hotkeys().map(|h| h.map(|h| h.text()).unwrap_or_default()), [snip, again]);
+        }
     }
 
     #[test]
@@ -679,6 +744,8 @@ mod tests {
         assert_eq!(config_dir_from(Some(r"D:\cfg".into()), Some(r"C:\Roaming".into())), Some(PathBuf::from(r"D:\cfg")));
         assert_eq!(config_dir_from(Some("".into()), Some(r"C:\Roaming".into())), Some(PathBuf::from(r"C:\Roaming\hypersnip")));
         assert_eq!(config_dir_from(None, None), None);
+        // (the same rule keeps the buffer and the last region in `%LOCALAPPDATA%`)
+        assert_eq!(config_dir_from(Some("".into()), Some(r"C:\Local".into())), Some(PathBuf::from(r"C:\Local\hypersnip")));
     }
 
     #[test]

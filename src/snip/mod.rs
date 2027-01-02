@@ -13,9 +13,10 @@
 //! | `capture.rs` | `BitBlt` of every monitor (and the window list), why GDI | the pure window filter; the capture itself by a run |
 //! | `hdr.rs` | the monitors with HDR on, their white level and their picture in half floats (a capture session) | by a run |
 //! | `tone.rs` | those half floats as the sRGB bytes of a snip | pure |
-//! | `keys.rs` | Escape, Tab and F, and while annotating the tool, text and edit keys, taken away from the program under the overlay (a hook for those keys, only while the overlay is up) | the pure state machine and the decision |
+//! | `keys.rs` | Escape, Tab, F and R, and while annotating the tool, text and edit keys, taken away from the program under the overlay (a hook for those keys, only while the overlay is up) | the pure state machine and the decision |
 //! | `kept.rs` | the copies a Windows notification opens again, and the `hypersnip:snip/<id>` address it opens | a folder of the test's own; the address parser |
 //! | `buffer.rs` | the last ten pictures saved from a snip, to insert into a later one | a folder of the test's own |
+//! | `last_region.rs` | the region of the last finished snip, kept for the next one, and whether it fits the monitors now | pure; a folder of the test's own |
 //! | `copy.rs` | `--copy <address>`: a kept snip or a GIF on the clipboard again, without a window (HyperIsland's Copy button) | the address parser |
 //! | `gif.rs` | the short GIF recording of a region: the frames taken fifteen times a second and written as only what changed | the pure parts (size, changed rectangle, delays) and a clip decoded again; the screen by a run |
 //! | `place.rs` | turns a toolkit window into a topmost cover of one monitor and holds its rectangle | the pure guard; the placing by a run |
@@ -35,6 +36,7 @@ pub mod gif;
 pub mod hdr;
 pub mod keys;
 pub mod kept;
+pub mod last_region;
 pub mod model;
 pub mod pattern;
 pub mod place;

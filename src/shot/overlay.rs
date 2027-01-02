@@ -91,7 +91,8 @@ impl OverlayView {
             return;
         }
         let p = self.to_screen(pos, cx);
-        if self.last == Some(p) {
+        // (the preview of the last region ends also when the pointer comes back to where it was)
+        if self.last == Some(p) && self.state.read(cx).model.peeking().is_none() {
             return;
         }
         self.last = Some(p);
@@ -225,6 +226,7 @@ impl Render for OverlayView {
                 None => (m, st.model.highlight(), st.model.limit(), st.model.mode(), st.model.dragging(), false, None, Vec::new()),
             }
         };
+        let peeking = !annotating && self.state.read(cx).model.peeking().is_some();
         let hole = target.map(|r| geom::to_local(&m, r));
         let dim: Hsla = hsla(0.0, 0.0, 0.0, DIM);
 
@@ -244,14 +246,15 @@ impl Render for OverlayView {
         // snip crosses from one monitor to the next is not drawn as if it were the snip's own)
         if let Some((x, y, hw, hh)) = hole.and_then(|r| plan::clip_to(r, w, h)).filter(|_| !annotating) {
             // the outline: thicker around a window (it points at a thing) than around a region that is being dragged
+            // or the last one that is previewed
             let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(accent(cx));
-            let thing = !annotating && (mode == model::Mode::Window || (mode == model::Mode::Region && !dragging));
+            let thing = !annotating && !peeking && (mode == model::Mode::Window || (mode == model::Mode::Region && !dragging));
             root = root.child(if thing { outline.border_4() } else { outline.border_1() });
         }
         // Choosing a region: the pixels around the pointer, on whichever monitor it is (during a drag the events stay with the window it
         // began in). (Before the size label, which stays readable over it.)
         let wanted = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.snip_loupe);
-        if wanted && !annotating && mode == model::Mode::Region && (dragging || self.pointer.is_some()) {
+        if wanted && !annotating && !peeking && mode == model::Mode::Region && (dragging || self.pointer.is_some()) {
             let st = self.state.read(cx);
             if let Some(p) = st.model.pointer().filter(|p| m.rect.contains(p.0, p.1)) {
                 let bar = plan::toolbar_rect(&m, plan::toolbar_width(super::toolbar::labels_width(cx), super::toolbar::has_projects(cx)));

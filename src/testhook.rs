@@ -4,6 +4,7 @@
 //!
 //! `point=X,Y` (the pointer moves there, virtual-screen pixels), `tab`, `full`, `take=L,T,R,B` (the region is taken as it is: no
 //! annotating), `select=L,T,R,B` (the region is chosen and the annotation phase begins, as a drag does), `cancel`, `wait` (nothing), `gif` (the GIF switch: a `select` then records),
+//! `again` (R and the toolbar's button: the last region), `peek=on|off` (the pointer on that button, or off it),
 //! `mode=region|window|screen` (the toolbar's mode buttons), `projects` (its project button: opens the list, or closes it),
 //! `project=NAME` (chosen in the list; without a name "No project").
 //! Once annotating: `tool=arrow|line|rect|ellipse|text|pencil|marker|number|censor|lens|eraser|spotlight|crop|picker|select|area|fill`, `drag=X1,Y1,X2,Y2`
@@ -30,7 +31,7 @@
 //! Steps are separated by `;`; one runs every 1.2 seconds (`HYPERSNIP_TEST_STEP_MS` changes it).
 //! A scripted run does not take the annotation keys from the keyboard (it is driven by its steps, and the person at the keyboard
 //! keeps typing); the key hook's own decisions are tested as pure code. `HYPERSNIP_TEST_OUT=<file>` makes the finished picture be written to that file, so a run can be checked pixel by pixel. `HYPERSNIP_TEST_NOCLIP=1` swaps the clipboard for one that takes everything and keeps nothing, so a test
-//! run does not touch the user's own clipboard.
+//! run does not touch the user's own clipboard. `HYPERSNIP_TEST_START=again` makes the first start one of the hotkey for the last region.
 
 use std::time::Duration;
 
@@ -107,6 +108,9 @@ pub enum Step {
     Insert(usize),
     Unkeep(usize),
     Mode(Mode),
+    /// The last region is chosen again.
+    Again,
+    Peek(bool),
     /// The toolbar's project button.
     Projects,
     /// A project of the list, by its name; empty is "No project".
@@ -288,6 +292,12 @@ pub fn parse(text: &str) -> Vec<Step> {
                     "screen" => Some(Step::Mode(Mode::Screen)),
                     _ => None,
                 },
+                ("again", _) => Some(Step::Again),
+                ("peek", _) => match arg.trim() {
+                    "on" => Some(Step::Peek(true)),
+                    "off" => Some(Step::Peek(false)),
+                    _ => None,
+                },
                 ("projects", _) => Some(Step::Projects),
                 ("project", _) => Some(Step::Project(arg.trim().to_string())),
                 ("tool", _) => tool_named(arg.trim()).map(Step::Tool),
@@ -394,6 +404,12 @@ pub fn no_clipboard() -> bool {
     std::env::var_os("HYPERSNIP_TEST_NOCLIP").is_some_and(|v| v == "1")
 }
 
+/// Whether this start is to be one of the hotkey for the last region: `HYPERSNIP_TEST_START=again`, for the first one only.
+pub fn first_start_is_again() -> bool {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) && std::env::var_os("HYPERSNIP_TEST_START").is_some_and(|v| v == "again")
+}
+
 /// Starts the steps of `HYPERSNIP_TEST` for the overlay that has just come up (nothing without the variable).
 pub fn run(cx: &mut gpui_kit::App) {
     let steps = std::env::var("HYPERSNIP_TEST").map(|t| parse(&t)).unwrap_or_default();
@@ -414,6 +430,11 @@ pub fn run(cx: &mut gpui_kit::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_steps_of_the_last_region_are_read() {
+        assert_eq!(parse("again;peek=on;peek=off;peek=maybe"), vec![Step::Again, Step::Peek(true), Step::Peek(false)]);
+    }
 
     #[test]
     fn the_project_steps_are_read() {

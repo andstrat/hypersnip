@@ -8,9 +8,9 @@ installed from rustyfiles' Settings › Add-ons.
 **Experimental.** It grows from rustyfiles' built-in snip; pinning, history, text recognition and scrolling capture
 are planned. It can already record short GIF clips (described below); longer recordings with sound and video files are planned as a separate add-on. Please report what goes wrong in the [issues](https://github.com/gelenmedya/hypersnip/issues).
 
-* `hypersnip.exe` opens its Settings window and ends when the window closes. There is no tray icon. With a hotkey set it stays
-  running with no window, to hold the hotkey ("Start with Windows" starts it hidden at sign-in, with `--resident`); clear the
-  hotkey and it ends once no window is open. A second plain start shows the running one's Settings.
+* `hypersnip.exe` opens its Settings window and ends when the window closes. There is no tray icon. With a hotkey set (one for a
+  snip, one for the last region) it stays running with no window, to hold the hotkey ("Start with Windows" starts it hidden at
+  sign-in, with `--resident`); clear both and it ends once no window is open. A second plain start shows the running one's Settings.
 * `hypersnip.exe --snip` takes a snip: it asks the running hypersnip, or does one snip and ends when none runs.
   `--snip --delay 5` waits five seconds first; the Settings window has buttons for 3, 5 and 10.
 * Region, window under the pointer (snapping, Tab turns it off), whole screen (F), over every monitor; copy to the clipboard,
@@ -18,6 +18,16 @@ are planned. It can already record short GIF clips (described below); longer rec
   instead of a full-size picture; the last 20 snips are kept for it in `%TEMP%\HyperSnip\snips`.
 * Pixel-exact regions: the arrow keys move the pointer by a pixel (Shift: ten), also while you drag, and with "Magnifying glass
   while choosing a region" on (Settings) a loupe beside the pointer shows the pixels around it.
+* The same region again, for two pictures with exactly the same frame: while a region is being chosen, R or the toolbar's button with
+  the two arrows takes the region of the last finished snip, at the same place on the screen. Pointing at the button shows the
+  region with its size first. Then it goes on as after drawing: drawing tools, copied at once, or recorded as a GIF, as you have set it.
+  The region counts as it was when the snip was finished (copied, saved, pinned, text recognised, recorded), with later resizing; a
+  cancelled snip or an old one opened from its notification changes nothing. It is remembered after hypersnip ends, in
+  `%LOCALAPPDATA%\hypersnip\last-region.toml`, as coordinates only. When there is none yet, or the monitors it lay on have another
+  place or size now, the button is greyed out and R does nothing.
+  "Hotkey for the last region" (Settings, empty by default) does it in one press, on a new picture of the screen and without the
+  choosing step; with "Copy as soon as a region is drawn" on, the region is copied without the screen being dimmed. Without a region that
+  can be taken it starts a normal snip. While it is set, hypersnip keeps running to hold it, as with the snip hotkey.
 * After a snip: hypersnip's own notice, a Windows notification, or nothing (Settings). A click on the Windows notification opens
   the snip again with the drawing tools, from the popup and from the notification centre: Windows starts the notification
   activator registered for it (`HKCU\Software\Classes\CLSID\{D69668B0-B015-4375-87AF-A75F08D825E3}`, `hypersnip.exe

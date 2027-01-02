@@ -16,6 +16,20 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
+/// What a global hotkey starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// A normal snip.
+    Snip,
+    /// The region of the last snip again.
+    Again,
+}
+
+impl Which {
+    /// In the order of the discriminants: an array with one entry for each is indexed by `as usize`.
+    pub const ALL: [Which; 2] = [Which::Snip, Which::Again];
+}
+
 /// The names of the keys that are not a letter or a digit: (name, virtual-key code).
 const NAMED: &[(&str, u32)] = &[
     ("PrintScreen", 0x2C),

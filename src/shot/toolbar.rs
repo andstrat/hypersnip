@@ -5,7 +5,8 @@
 //! It never takes the foreground (see `mod.rs`): a click on a button is a click, and nothing changes hands.
 //!
 //! The look follows inalterm's controls: the logo, then the modes as one segmented track whose chosen part is outlined and written in
-//! the accent (a tint, not a block of colour), the project button when there are projects, then the drawing-tools switch, the settings button and the close button. The window is
+//! the accent (a tint, not a block of colour), the button for the last region (greyed out without one, so the bar keeps its width and
+//! the function can be found), the project button when there are projects, then the drawing-tools switch, the settings button and the close button. The window is
 //! as wide as these (`plan::toolbar_width`, from the labels measured in its font), so nothing is left over. Hover and press tint every part, so a press always shows.
 
 use gpui_kit::assets::IconName;
@@ -178,6 +179,23 @@ impl Render for ToolbarView {
                 .border_1()
                 .cursor_pointer()
         };
+        // the last region again: pointing at it shows the region on the screen, a click takes it
+        let usable = self.state.read(cx).model.has_last();
+        let again = button("snip-again")
+            .border_color(transparent_black())
+            .text_color(c.secondary)
+            .when(usable, move |d| d.hover(move |s| s.bg(hover).text_color(c.text)).active(move |s| s.bg(pressed)))
+            .when(!usable, |d| d.opacity(0.4).cursor_default())
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(if usable { text::again() } else { text::again_none() }).build(w, cx))
+            .child(Icon::new(IconName::Repeat).size(px(16.)))
+            .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.model.set_peek(*on);
+                    cx.notify();
+                });
+            }))
+            // (put off: it takes this window away, which fails while the window handles its own click)
+            .when(usable, |d| d.on_click(cx.listener(|_, _, _, cx| cx.defer(super::take_last))));
         // the project whose folder saved files go to: a click opens the list under the bar
         let project = has_projects(cx).then(|| {
             let active = cx.try_global::<crate::settings::Settings>().and_then(|s| s.project());
@@ -216,6 +234,7 @@ impl Render for ToolbarView {
             .text_size(px(13.))
             .child(img(self.logo.clone()).size(px(24.)).flex_shrink_0())
             .child(track)
+            .child(again)
             .child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(c.separator))
             .when_some(project, |d, project| d.child(project).child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(c.separator)))
             .child(
