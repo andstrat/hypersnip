@@ -2,7 +2,7 @@
 //! censors and the layer of shapes, text and handles over the frozen picture. The model is `crate::annot`; this is the GPUI half.
 //!
 //! WHAT IS DRAWN HOW. Shapes are paths and quads painted in a canvas (cheap, on the GPU, the same geometry the file gets, see
-//! `annot::model::arrow_shape`); text and the digits of numbered markers are ordinary text elements; the censors are small pictures
+//! `annot::line`); text and the digits of numbered markers are ordinary text elements; the censors are small pictures
 //! made by the very code the file uses (`annot::raster`). The order is the file's (`model::paint_order`): canvases, text and pictures
 //! take turns, so that a piece or an eraser stroke covers the text and the censors made before it. A censor that is being
 //! dragged or resized shows a plain frame instead of a picture: the picture is made when the button comes up (a blur of a big
@@ -10,19 +10,25 @@
 //!
 //! The layer is clipped to the snip's rectangle: what lies outside it is not in the file.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::*;
 
 use super::finish::Source;
+use super::plan;
+use crate::annot::boxed::{BoxLook, Boxed, Inside};
+use crate::annot::shapes::{Entry, Form};
 use crate::annot::edit::Editor;
-use crate::annot::gdi_text::{FAMILY, MONO};
+use crate::annot::gdi_text::FAMILY;
 use crate::annot::text_layout::Layout;
 use crate::annot::model::{CODE_GROUND, PtF};
 use crate::annot::gesture::Gesture;
+use crate::annot::line::{self, Choice, Drawn, Head, Look, Pieces, Route, Shape};
 use crate::annot::raster;
-use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, handle_points};
+use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Grip, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, Tool, handle_points};
 use crate::rect::Rect;
 use crate::snip::frame::{Frame, Part, crop_parts};
 use crate::snip::geom::Monitor;
@@ -84,6 +90,43 @@ struct Patch {
 /// A kept picture of the snip: the items and arrows on it, the snip's rectangle and the pixels.
 type Under = (Vec<Item>, Rect, Vec<(usize, Link)>, Arc<Frame>);
 
+/// The panel beside the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Options {
+    Line,
+    Box,
+    /// The picker of shapes.
+    Shapes,
+}
+
+impl Options {
+    /// Its size, logical px.
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            Options::Line => (plan::LINE_PANEL_W, plan::LINE_PANEL_H),
+            Options::Box => (plan::BOX_PANEL_W, plan::BOX_PANEL_H),
+            // (its buttons may be smaller on a small monitor, see `plan::picker_rect`)
+            Options::Shapes => plan::picker_size(plan::PICKER_BUTTON as f32),
+        }
+    }
+}
+
+/// What a see-through rectangle's picture is made of. The rectangle is as it lies from the picture's top-left, so that moving it by
+/// whole pixels makes no new one.
+#[derive(Clone, PartialEq)]
+struct BoxKey {
+    boxed: Boxed,
+    color: Color,
+    width: f32,
+}
+
+/// A rectangle's picture without its text.
+struct Ground {
+    key: BoxKey,
+    size: (u32, u32),
+    pixels: tiny_skia::Pixmap,
+}
+
 /// The session of annotating one snip.
 pub struct Annot {
     pub doc: Doc,
@@ -99,6 +142,15 @@ pub struct Annot {
     pub(super) stepped: Option<(i32, i32)>,
     /// The picture point under the pointer when a drag began to move the view.
     pan: Option<model::PtF>,
+    /// Where the annotation bar stands (it stays there when the snip is resized), and which options are open beside it.
+    pub(super) bar: Rect,
+    pub(super) panel: Option<Options>,
+    /// The pictures of the see-through rectangles, by item: made as they are drawn, so that a draft or a dragged one is never stale.
+    boxes: RefCell<HashMap<u32, (BoxKey, Arc<RenderImage>)>>,
+    /// Those of them that were replaced, until they are let go of with the others.
+    replaced: RefCell<Vec<Arc<RenderImage>>>,
+    /// The last of them without its text, so that a key typed into it draws only the letters anew.
+    ground: RefCell<Option<Ground>>,
     /// The snip as it is under a magnifying glass, kept while the glass is dragged over it.
     under: Option<Under>,
     /// The pictures of the pieces, by the bitmap's id; they live as long as the session (undo may bring any of them back).
@@ -107,7 +159,7 @@ pub struct Annot {
 
 impl Annot {
     pub fn new(sel: Rect, limit: Rect, unit: f32) -> Annot {
-        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new(), retired: Vec::new(), zoom: 1.0, focus: (0.0, 0.0), zoomed_sel: sel, pan: None, stepped: None, under: None }
+        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new(), retired: Vec::new(), boxes: RefCell::default(), replaced: RefCell::default(), ground: RefCell::default(), zoom: 1.0, focus: (0.0, 0.0), zoomed_sel: sel, pan: None, bar: Rect::default(), panel: None, stepped: None, under: None }
     }
 
     /// The bytes of a censor's preview.
@@ -191,8 +243,112 @@ impl Annot {
         self.pan.take().is_some()
     }
 
+    /// A tool was picked, by its key or its button (the one that is on, too).
+    pub fn pick_tool(&mut self, t: Tool) {
+        self.doc.finish_edit();
+        self.gesture.abort(&mut self.doc);
+        self.doc.tool = t;
+        self.doc.area = None;
+        self.panel = None;
+        // (a drawing tool starts afresh: the colour and size it is given must not recolour the item last drawn)
+        if t != Tool::Select {
+            self.doc.selected = None;
+        }
+    }
+
+    /// The Shapes tool's button in the bar: picks the tool and opens the picker, or closes it again.
+    pub fn picker_button(&mut self) {
+        if self.doc.tool == Tool::Shape && self.panel == Some(Options::Shapes) {
+            self.panel = None;
+        } else {
+            self.pick_tool(Tool::Shape);
+            self.panel = Some(Options::Shapes);
+        }
+    }
+
+    /// A shape was chosen in the picker: the next drag draws it. A selected one stays as it is, and is let go of.
+    pub fn choose_shape(&mut self, entry: &'static Entry) {
+        self.pick_tool(Tool::Shape);
+        self.doc.shape = entry;
+    }
+
+    /// Which options the bar offers for what is selected or being drawn.
+    pub fn options_offered(&self) -> Option<Options> {
+        if self.doc.line_look().is_some() {
+            Some(Options::Line)
+        } else {
+            self.doc.box_look().map(|_| Options::Box)
+        }
+    }
+
+    /// The picture of a see-through rectangle, and where it lies (picture pixels).
+    fn box_image(&self, it: &Item, b: &Boxed) -> Option<(Arc<RenderImage>, FRect)> {
+        let (at, (w, h)) = raster::box_place(b, it.width);
+        let place = FRect { l: at.0 as f32, t: at.1 as f32, r: (at.0 + w as i32) as f32, b: (at.1 + h as i32) as f32 };
+        let key = BoxKey { boxed: b.translate((-place.l, -place.t)), color: it.color, width: it.width };
+        if let Some((k, image)) = self.boxes.borrow().get(&it.id)
+            && *k == key
+        {
+            return Some((image.clone(), place));
+        }
+        let picture = self.box_pixels(&key, (w, h))?;
+        let (w, h) = (picture.width(), picture.height());
+        let mut data = picture.take();
+        // (the toolkit takes B G R A with the colour not multiplied by the alpha; the opacity goes into the alpha)
+        for p in data.as_chunks_mut::<4>().0 {
+            let a = u32::from(p[3]);
+            let straight = |c: u8| (u32::from(c) * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
+            let alpha = (a * u32::from(b.look.opacity) + 50) / 100;
+            *p = [straight(p[2]), straight(p[1]), straight(p[0]), alpha as u8];
+        }
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::from_raw(w, h, data)?)]));
+        if let Some((_, old)) = self.boxes.borrow_mut().insert(it.id, (key, image.clone())) {
+            self.replaced.borrow_mut().push(old);
+        }
+        Some((image, place))
+    }
+
+    /// The pixels of the file for `key`, whose place is the picture's own.
+    fn box_pixels(&self, key: &BoxKey, size: (u32, u32)) -> Option<tiny_skia::Pixmap> {
+        let b = &key.boxed;
+        if !b.has_text() {
+            return raster::box_ground(b, key.color, key.width, size);
+        }
+        let bare = BoxKey { boxed: Boxed { text: String::new(), em: 0.0, layout: Default::default(), ..b.clone() }, ..*key };
+        let mut ground = self.ground.borrow_mut();
+        if !ground.as_ref().is_some_and(|g| g.key == bare && g.size == size) {
+            *ground = Some(Ground { pixels: raster::box_ground(b, key.color, key.width, size)?, key: bare, size });
+        }
+        let mut picture = ground.as_ref()?.pixels.clone();
+        raster::box_text(&mut picture, b, key.color, key.width);
+        Some(picture)
+    }
+
+    /// Escape: a drag in the air is dropped first, then the options close, then the typing ends, then the selection goes. False when
+    /// there was none of these, and the snip itself is cancelled.
+    pub fn escape(&mut self) -> bool {
+        if self.gesture.active() {
+            self.gesture.abort(&mut self.doc);
+            return true;
+        }
+        self.panel.take().is_some() || self.doc.escape()
+    }
+
     /// The pictures to let go of.
     pub fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
+        let (doc, replaced) = (&self.doc, self.replaced.get_mut());
+        // (and the pictures of rectangles that are gone or solid again)
+        self.boxes.get_mut().retain(|id, (_, image)| {
+            let wanted = doc.items.iter().chain(doc.draft.iter()).any(|i| i.id == *id && matches!(&i.kind, Kind::Boxed(b) if b.as_picture()));
+            if !wanted {
+                replaced.push(image.clone());
+            }
+            wanted
+        });
+        if self.boxes.get_mut().is_empty() {
+            *self.ground.get_mut() = None;
+        }
+        self.retired.append(replaced);
         std::mem::take(&mut self.retired)
     }
 
@@ -319,10 +475,13 @@ struct Paintable {
     area: Option<FRect>,
     /// The box the fill tool is dragging.
     fill: Option<FRect>,
-    selected: Option<Item>,
+    /// The selected item, and what it can be dragged by.
+    selected: Option<(Item, Vec<(Grip, PtF)>)>,
+    /// The boxes of call-outs without a border that are selected or being drawn: their edge is shown, and is not in the picture.
+    edges: Vec<Vec<PtF>>,
     accent: Hsla,
-    /// The selection frame's margin, picture pixels.
-    margin: f32,
+    /// Picture pixels of a logical pixel on the screen (see `Doc::reach_unit`).
+    unit: f32,
 }
 
 /// The layer of one window: censor previews, shapes, text and the selected item's frame, drawn through `v` and cut to `clip` (window
@@ -333,7 +492,13 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
     let s = v.scale;
     let sel_l = clip;
     let (sx, sy, sw, sh) = (f32::from(sel_l.origin.x), f32::from(sel_l.origin.y), f32::from(sel_l.size.width), f32::from(sel_l.size.height));
-    let top = Paintable { v, clip, sel: doc.sel, crop: doc.crop_draft, area: doc.area, fill: doc.fill_draft, selected: doc.selected.and_then(|id| doc.item(id)).cloned(), accent, margin: 3.0 * doc.reach_unit() };
+    let bare = |it: &Item| match &it.kind {
+        Kind::Boxed(b) if b.form.is_callout() && !b.geometry().border => Some(b.closed_outline()),
+        _ => None,
+    };
+    let typed = doc.editing().filter(|id| Some(*id) != doc.selected);
+    let edges = [doc.selected, typed].into_iter().flatten().filter_map(|id| doc.item(id)).chain(doc.draft.iter()).filter_map(bare).collect();
+    let top = Paintable { edges, v, clip, sel: doc.sel, crop: doc.crop_draft, area: doc.area, fill: doc.fill_draft, selected: doc.selected.and_then(|id| doc.item(id)).map(|it| (it.clone(), doc.grips_of(it))), accent, unit: doc.reach_unit() };
     // the clipped space: children are placed in WINDOW coordinates, the clip moves them back
     let mut inner = div().absolute().left(px(-sx)).top(px(-sy)).w(px(win_w)).h(px(win_h));
     let canvas_of = |f: Painter| canvas(|_, _, _| (), move |_, _, window, cx| f(window, cx)).absolute().left_0().top_0().w(px(win_w)).h(px(win_h));
@@ -382,8 +547,10 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
             flush!();
             boxed = false;
         }
-        // a picture, or what covers: the text made before it goes under it (a censor only comes after a text it hides)
-        if (it.kind.covers() || matches!(it.kind, Kind::Censor { .. })) && !texts.is_empty() {
+        // a picture, or what covers: the text made before it goes under it (a censor only comes after a text it hides); a filled
+        // rectangle covers too
+        let filled = matches!(&it.kind, Kind::Boxed(b) if b.filled());
+        if (it.kind.covers() || matches!(it.kind, Kind::Censor { .. }) || filled) && !texts.is_empty() {
             flush!();
         }
         match &it.kind {
@@ -401,6 +568,31 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
                 }
                 None => run.push(Op::Item { item: it.clone(), editing: false }),
             },
+            Kind::Boxed(b) => {
+                let open = doc.editor().filter(|_| doc.editing() == Some(it.id));
+                let words = || {
+                    let mut t = TextPaint::new(open, v, b.text_origin(it.width), b.layout.clone(), b.ink(it.color), None, accent);
+                    t.turn = (b.angle != 0.0).then(|| (b.middle(), b.angle));
+                    t
+                };
+                if b.as_picture() {
+                    flush!();
+                    if let Some((image, place)) = a.box_image(it, b) {
+                        inner = inner.child(picture(&image, place));
+                    }
+                    // (the letters are in the picture: only the caret and the selection are painted over it)
+                    if open.is_some() {
+                        texts.push(text_of(TextPaint { letters: false, ..words() }));
+                    }
+                } else {
+                    run.push(Op::Item { item: it.clone(), editing: false });
+                    if b.has_text() || open.is_some() {
+                        texts.push(text_of(words()));
+                        // (what comes next goes over these letters)
+                        boxed = true;
+                    }
+                }
+            }
             Kind::Text { at, bg, layout, .. } => {
                 let ink = if *bg { it.color.contrast() } else { it.color };
                 let ground = bg.then(|| (it.bounds(), it.color, it.width * 0.25));
@@ -445,6 +637,105 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
     div().absolute().left(px(sx)).top(px(sy)).w(px(sw)).h(px(sh)).overflow_hidden().child(inner)
 }
 
+/// A small picture of a rectangle in the look `look`, as the options show it.
+pub fn box_choice_picture(look: BoxLook, color: Color) -> impl IntoElement {
+    const WIDTH: f32 = 1.3;
+    let paint = move |b: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+        let v = View { left: -f32::from(b.origin.x), top: -f32::from(b.origin.y), scale: 1.0 };
+        let mut boxed = Boxed::new(FRect { l: 3.0, t: 2.0, r: SMALL_LINE.0 - 3.0, b: SMALL_LINE.1 - 2.0 });
+        boxed.look = look;
+        paint_box(window, &v, &boxed, color, WIDTH);
+    };
+    canvas(|_, _, _| (), paint).w(px(SMALL_LINE.0)).h(px(SMALL_LINE.1)).flex_shrink_0()
+}
+
+/// A shape as the picker draws it, in a square of `size` logical px.
+struct Icon {
+    /// The closed outlines and open lines, and what is dotted: the box of a call-out without a border.
+    solid: Vec<(Vec<PtF>, bool)>,
+    dotted: Option<Vec<PtF>>,
+}
+
+fn icon_of(entry: &Entry, size: u32) -> Icon {
+    let (w, h) = (size as f32, size as f32 * 0.82);
+    // (a call-out leaves room for its tip)
+    let (r, tip) = if entry.form.is_bubble() {
+        (FRect { l: 1.0, t: 1.0, r: w - 1.0, b: h * 0.72 }, Some((w * 0.22, h - 0.5)))
+    } else if entry.form.is_callout() {
+        (FRect { l: w * 0.4, t: 1.0, r: w - 1.0, b: h * 0.66 }, Some((1.0, h - 1.0)))
+    } else {
+        (FRect { l: 1.0, t: 1.0, r: w - 1.0, b: h - 1.0 }, None)
+    };
+    let mut b = Boxed::of(Tool::Shape, entry.form, r);
+    b.look.radius = if entry.rounded { h * 0.22 } else { 0.0 };
+    if let Some(tip) = tip {
+        b = b.with_tip(tip);
+    }
+    let down = (size as f32 - h) / 2.0;
+    let moved = |v: Vec<PtF>| -> Vec<PtF> { v.into_iter().map(|p| (p.0, p.1 + down)).collect() };
+    let g = b.geometry();
+    let dotted = (!g.border).then(|| moved(vec![(r.l, r.t), (r.r, r.t), (r.r, r.b), (r.l, r.b), (r.l, r.t)]));
+    let rings = if g.border { g.rings } else { Vec::new() };
+    let solid = rings.into_iter().map(|v| (moved(v), true)).chain(g.lines.into_iter().map(|v| (moved(v), false))).collect();
+    Icon { solid, dotted }
+}
+
+thread_local! {
+    /// The pictures of the entries by size, made once: the overlay is painted on every movement of the pointer.
+    static ICONS: RefCell<HashMap<(&'static str, u32), Rc<Icon>>> = RefCell::default();
+}
+
+pub fn shape_icon(entry: &'static Entry, size: u32, col: Hsla) -> impl IntoElement {
+    let icon = ICONS.with(|all| all.borrow_mut().entry((entry.id, size)).or_insert_with(|| Rc::new(icon_of(entry, size))).clone());
+    let paint = move |b: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+        let v = View { left: -f32::from(b.origin.x), top: -f32::from(b.origin.y), scale: 1.0 };
+        let mut path = PathBuilder::stroke(px(1.2));
+        for (line, closed) in &icon.solid {
+            path.add_polygon(&line.iter().map(|p| lp(&v, *p)).collect::<Vec<_>>(), *closed);
+        }
+        if let Some(outline) = &icon.dotted {
+            for side in outline.windows(2) {
+                for (a, z) in model::dashed_segments(side[0], side[1], 1.5, 2.0) {
+                    path.add_polygon(&[lp(&v, a), lp(&v, z)], false);
+                }
+            }
+        }
+        if let Ok(p) = path.build() {
+            window.paint_path(p, col);
+        }
+    };
+    canvas(|_, _, _| (), paint).w(px(size as f32)).h(px(size as f32)).flex_shrink_0()
+}
+
+/// A small picture of a line, `SMALL_LINE` in size.
+const SMALL_LINE: (f32, f32) = (34.0, 18.0);
+
+fn small_line(shape: Shape, head: f32, pattern: f32, col: Hsla) -> impl IntoElement {
+    const WIDTH: f32 = 1.7;
+    let paint = move |b: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+        let v = View { left: -f32::from(b.origin.x), top: -f32::from(b.origin.y), scale: 1.0 };
+        paint_line(window, &v, &line::drawn_sized(&shape, WIDTH, head, pattern), WIDTH, col);
+    };
+    canvas(|_, _, _| (), paint).w(px(SMALL_LINE.0)).h(px(SMALL_LINE.1)).flex_shrink_0()
+}
+
+/// The ends of a small picture's line: level, or rising to show its route.
+fn small_shape(look: Look, rising: bool) -> Shape {
+    let (a, b) = if rising { ((4.0, 15.0), (30.0, 3.0)) } else { ((3.0, 9.0), (31.0, 9.0)) };
+    let bends = if rising && look.route == Route::Curved { vec![(12.0, 6.0), (22.0, 12.0)] } else { Vec::new() };
+    Shape { bends, ..Shape::new(a, b, look) }
+}
+
+/// One choice of the line options as a small line.
+pub fn choice_picture(choice: Choice, col: Hsla) -> impl IntoElement {
+    small_line(small_shape(Look::default().with(choice), matches!(choice, Choice::Route(_))), 10.0, 1.0, col)
+}
+
+/// Everything that is chosen, as one small line. (Smaller ends and closer dashes: all of it must fit.)
+pub fn look_picture(look: Look, col: Hsla) -> impl IntoElement {
+    small_line(small_shape(look, look.route != Route::Straight), 7.0, 0.5, col)
+}
+
 /// The handles of the snip's rectangle (drawn over everything, outside the clip) in this window.
 pub fn sel_handles(doc: &Doc, m: Monitor, accent: Hsla) -> Vec<Div> {
     handle_points(doc.sel_f())
@@ -480,6 +771,10 @@ struct TextPaint {
     caret: Option<usize>,
     selection: Option<std::ops::Range<usize>>,
     accent: Hsla,
+    /// Turned around this point by this angle (a rectangle's text).
+    turn: Option<(PtF, f32)>,
+    /// Off when the letters are in a picture already.
+    letters: bool,
 }
 
 impl TextPaint {
@@ -487,7 +782,7 @@ impl TextPaint {
     fn new(open: Option<&Editor>, v: View, at: PtF, layout: Arc<Layout>, ink: Color, ground: Option<(FRect, Color, f32)>, accent: Hsla) -> TextPaint {
         // (on whole pixels, as in the file)
         let at = (at.0.round(), at.1.round());
-        TextPaint { v, at, layout, ink, ground, caret: open.map(|e| e.caret()), selection: open.map(|e| e.selection()), accent }
+        TextPaint { v, at, layout, ink, ground, caret: open.map(|e| e.caret()), selection: open.map(|e| e.selection()), accent, turn: None, letters: true }
     }
 }
 
@@ -501,22 +796,34 @@ fn paint_text(t: &TextPaint, clip: Bounds<Pixels>, window: &mut Window, cx: &mut
         if let Some((r, color, radius)) = t.ground {
             window.paint_quad(fill(lrect(&v, r), hsla_of(color, 1.0)).corner_radii(px(radius / s)));
         }
-        for row in &t.layout.rows {
+        // (a turned box is no quad: it is painted as a path)
+        let area = |window: &mut Window, l: f32, top: f32, r: f32, b: f32, col: Hsla| match t.turn {
+            None => window.paint_quad(fill(rect(l, top, r, b), col)),
+            Some((middle, angle)) => {
+                let corners = [(l, top), (r, top), (r, b), (l, b)].map(|p| lp(&v, crate::annot::boxed::turn((t.at.0 + p.0, t.at.1 + p.1), middle, angle)));
+                let mut pb = PathBuilder::fill();
+                pb.add_polygon(&corners, true);
+                if let Ok(p) = pb.build() {
+                    window.paint_path(p, col);
+                }
+            }
+        };
+        for row in t.layout.rows.iter().filter(|_| t.letters) {
             for run in row.runs.iter().filter(|r| r.style.code) {
-                window.paint_quad(fill(rect(run.x, row.top, run.x + run.width(), row.top + row.height), hsla_of(t.ink, CODE_GROUND)));
+                area(window, run.x, row.top, run.x + run.width(), row.top + row.height, hsla_of(t.ink, CODE_GROUND));
             }
         }
         if let Some(sel) = t.selection.clone().filter(|r| !r.is_empty()) {
             for (l, top, r, b) in t.layout.selection_boxes(sel) {
-                window.paint_quad(fill(rect(l, top, r, b), Hsla { a: 0.4, ..t.accent }));
+                area(window, l, top, r, b, Hsla { a: 0.4, ..t.accent });
             }
         }
-        for row in &t.layout.rows {
+        for row in t.layout.rows.iter().filter(|_| t.letters) {
             for run in &row.runs {
                 if run.text.trim().is_empty() && !run.style.strike {
                     continue;
                 }
-                let mut f = font(if run.face.mono { MONO } else { FAMILY });
+                let mut f = font(run.face.family());
                 f.weight = FontWeight(f32::from(run.face.weight));
                 if run.face.italic {
                     f.style = FontStyle::Italic;
@@ -539,10 +846,8 @@ fn paint_text(t: &TextPaint, clip: Bounds<Pixels>, window: &mut Window, cx: &mut
         if let Some(pos) = t.caret {
             let (x, row) = t.layout.caret(pos);
             if let Some(row) = t.layout.rows.get(row) {
-                let mut b = rect(x, row.top, x, row.top + row.height);
-                b.size.width = px(2.0);
-                b.origin.x -= px(1.0);
-                window.paint_quad(fill(b, hsla_of(t.ink, 1.0)));
+                // (two logical pixels, whatever the zoom)
+                area(window, x - s, row.top, x + s, row.top + row.height, hsla_of(t.ink, 1.0));
             }
         }
     });
@@ -609,13 +914,58 @@ fn paint_top(f: &Paintable, window: &mut Window) {
         if let Some(r) = f.area {
             window.paint_quad(outline(lrect(&v, r), f.accent, BorderStyle::Dashed));
         }
-        if let Some(it) = &f.selected {
-            let b = lrect(&v, it.bounds().inflate(f.margin));
-            window.paint_quad(outline(b, f.accent, BorderStyle::Dashed));
-            for (_, p) in it.grips() {
+        for edge in &f.edges {
+            if let Some(p) = path_of(&edge.iter().map(|p| lp(&v, *p)).collect::<Vec<_>>(), false, 1.0) {
+                window.paint_path(p, hsla(0., 0., 0.5, 0.8));
+            }
+        }
+        if let Some((it, grips)) = &f.selected {
+            match &it.kind {
+                // (a turned rectangle's frame turns with it)
+                Kind::Boxed(b) if b.angle != 0.0 => {
+                    let out = 3.0 * f.unit + it.width / 2.0;
+                    let frame = b.r.inflate(out);
+                    let corners = [(frame.l, frame.t), (frame.r, frame.t), (frame.r, frame.b), (frame.l, frame.b), (frame.l, frame.t)];
+                    let turned: Vec<PtF> = corners.into_iter().map(|p| b.to_picture(p)).collect();
+                    for side in turned.windows(2) {
+                        for (a, z) in model::dashed_segments(side[0], side[1], 6.0 * f.unit, 4.0 * f.unit) {
+                            if let Some(p) = path_of(&[lp(&v, a), lp(&v, z)], false, 1.0) {
+                                window.paint_path(p, f.accent);
+                            }
+                        }
+                    }
+                }
+                _ => window.paint_quad(outline(lrect(&v, it.bounds().inflate(3.0 * f.unit)), f.accent, BorderStyle::Dashed)),
+            }
+            let upright = matches!(&it.kind, Kind::Arrow(s) | Kind::Line(s) if s.across());
+            for &(grip, p) in grips {
                 let at = lp(&v, p);
-                let h = px(4.5);
-                window.paint_quad(quad(Bounds::new(point(at.x - h, at.y - h), size(h * 2.0, h * 2.0)), px(2.), hsla(0., 0., 1., 1.), px(1.), f.accent, BorderStyle::Solid));
+                let white = hsla(0., 0., 1., 1.);
+                // (half its width and height, its corners, what it is filled with and its edge)
+                let (w, h, round, ground, edge, line) = match grip {
+                    Grip::Bend(_) => (5.5, 5.5, 5.5, white, 2.0, f.accent),
+                    Grip::NewBend(_) => (4.5, 4.5, 4.5, f.accent, 1.5, white),
+                    Grip::Middle if upright => (3.5, 10.0, 3.5, white, 1.5, f.accent),
+                    Grip::Middle => (10.0, 3.5, 3.5, white, 1.5, f.accent),
+                    Grip::Round => (4.0, 4.0, 4.0, f.accent, 1.5, white),
+                    Grip::Rotate => (5.5, 5.5, 5.5, white, 2.0, f.accent),
+                    _ => (4.5, 4.5, 2.0, white, 1.0, f.accent),
+                };
+                // (a call-out's tip: a diamond, unlike the square resize handles)
+                if grip == Grip::Tip {
+                    let (x, y, d) = (f32::from(at.x), f32::from(at.y), 6.5);
+                    let corners = [(x - d, y), (x, y - d), (x + d, y), (x, y + d)].map(|(x, y)| point(px(x), px(y)));
+                    let mut inside = PathBuilder::fill();
+                    inside.add_polygon(&corners, true);
+                    if let Ok(p) = inside.build() {
+                        window.paint_path(p, f.accent);
+                    }
+                    if let Some(p) = path_of(&corners, true, 1.5) {
+                        window.paint_path(p, white);
+                    }
+                    continue;
+                }
+                window.paint_quad(quad(Bounds::new(point(at.x - px(w), at.y - px(h)), size(px(w * 2.0), px(h * 2.0))), px(round), ground, px(edge), line, BorderStyle::Solid));
             }
         }
     });
@@ -625,44 +975,8 @@ fn paint_item(it: &Item, v: &View, s: f32, editing: bool, accent: Hsla, window: 
     let col = hsla_of(it.color, 1.0);
     let w = it.width / s;
     match &it.kind {
-        Kind::Line { a, b } => {
-            if let Some(p) = path_of(&[lp(v, *a), lp(v, *b)], false, w) {
-                window.paint_path(p, col);
-            }
-            // (round caps: a dot at each end, the toolkit's strokes are butt-capped)
-            dot(window, lp(v, *a), w / 2.0, col);
-            dot(window, lp(v, *b), w / 2.0, col);
-        }
-        Kind::Arrow { a, b } => {
-            let shape = model::arrow_shape(*a, *b, it.width);
-            if let Some(p) = path_of(&[lp(v, *a), lp(v, shape.shaft_end)], false, w) {
-                window.paint_path(p, col);
-            }
-            dot(window, lp(v, *a), w / 2.0, col);
-            let mut pb = PathBuilder::fill();
-            pb.add_polygon(&[lp(v, shape.tip), lp(v, shape.left), lp(v, shape.right)], true);
-            if let Ok(p) = pb.build() {
-                window.paint_path(p, col);
-            }
-        }
-        Kind::Rect(r) => {
-            let b = lrect(v, r.inflate(it.width / 2.0));
-            window.paint_quad(quad(b, px(0.), hsla(0., 0., 0., 0.), px(w), col, BorderStyle::Solid));
-        }
-        Kind::Ellipse(r) => {
-            let (cx, cy) = ((r.l + r.r) / 2.0, (r.t + r.b) / 2.0);
-            let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
-            let n = 96;
-            let pts: Vec<Point<Pixels>> = (0..n)
-                .map(|i| {
-                    let a = i as f32 / n as f32 * std::f32::consts::TAU;
-                    lp(v, (cx + rx * a.cos(), cy + ry * a.sin()))
-                })
-                .collect();
-            if let Some(p) = path_of(&pts, true, w) {
-                window.paint_path(p, col);
-            }
-        }
+        Kind::Line(shape) | Kind::Arrow(shape) => paint_line(window, v, &line::drawn(shape, it.width), it.width, col),
+        Kind::Boxed(b) => paint_box(window, v, b, it.color, it.width),
         Kind::Pencil(pts) => freehand(window, v, pts, w, col),
         Kind::Marker(pts) => freehand(window, v, pts, w * MARKER_FACTOR, hsla_of(it.color, MARKER_ALPHA)),
         Kind::Number { at, arrow, label, layout, .. } => {
@@ -712,6 +1026,128 @@ fn paint_item(it: &Item, v: &View, s: f32, editing: bool, accent: Hsla, window: 
     }
 }
 
+/// Where a polyline turns so sharply that the two strokes leave a notch between them (a curve's pieces do not).
+fn is_corner(a: PtF, b: PtF, c: PtF) -> bool {
+    let (u, v) = ((b.0 - a.0, b.1 - a.1), (c.0 - b.0, c.1 - b.1));
+    u.0 * v.0 + u.1 * v.1 < 0.95 * u.0.hypot(u.1) * v.0.hypot(v.1)
+}
+
+/// Strokes of `width` picture pixels with round corners, as in the file. (The toolkit's strokes have flat ends and pointed corners: a
+/// line is cut at its corners, and a dot goes on each.) `caps`: round ends too.
+fn strokes<'a>(window: &mut Window, v: &View, lines: impl IntoIterator<Item = &'a [PtF]>, width: f32, caps: bool, col: Hsla) {
+    let w = width / v.scale;
+    let mut b = PathBuilder::stroke(px(w));
+    let mut dots = Vec::new();
+    for line in lines.into_iter().filter(|l| l.len() > 1) {
+        let mut from = 0;
+        for i in 1..line.len() {
+            if i + 1 == line.len() || is_corner(line[i - 1], line[i], line[i + 1]) {
+                let points: Vec<Point<Pixels>> = line[from..=i].iter().map(|p| lp(v, *p)).collect();
+                b.add_polygon(&points, false);
+                if i + 1 < line.len() {
+                    dots.push(line[i]);
+                }
+                from = i;
+            }
+        }
+        if caps {
+            dots.extend([line[0], line[line.len() - 1]]);
+        }
+    }
+    if let Ok(p) = b.build() {
+        window.paint_path(p, col);
+    }
+    for p in dots {
+        dot(window, lp(v, p), w / 2.0, col);
+    }
+}
+
+/// A line or an arrow, the same geometry as in the file (see `raster::draw_line`).
+fn paint_line(window: &mut Window, v: &View, d: &Drawn, width: f32, col: Hsla) {
+    let closed = |points: &[PtF]| -> Vec<PtF> { points.iter().chain(points.first()).copied().collect() };
+    match &d.pieces {
+        Pieces::Solid => strokes(window, v, [d.shaft.as_slice()], width, true, col),
+        Pieces::Dashes(dashes) => strokes(window, v, dashes.iter().map(Vec::as_slice), width, false, col),
+        Pieces::Dots(dots) => dots.iter().for_each(|p| dot(window, lp(v, *p), width / v.scale / 2.0, col)),
+    }
+    for head in &d.heads {
+        match head {
+            Head::Filled(points) => {
+                let mut pb = PathBuilder::fill();
+                pb.add_polygon(&points.iter().map(|p| lp(v, *p)).collect::<Vec<_>>(), true);
+                if let Ok(p) = pb.build() {
+                    window.paint_path(p, col);
+                }
+                strokes(window, v, [closed(points).as_slice()], line::rim(width), true, col);
+            }
+            Head::Hollow(points) => strokes(window, v, [closed(points).as_slice()], line::thin(width), true, col),
+            Head::Open(points) => strokes(window, v, [points.as_slice()], width, true, col),
+            Head::Disc(c, r) => dot(window, lp(v, *c), r / v.scale, col),
+        }
+    }
+}
+
+/// A rectangle, the same geometry as in the file (see `raster::draw_box`).
+fn paint_box(window: &mut Window, v: &View, b: &Boxed, color: Color, width: f32) {
+    let col = hsla_of(color, 1.0);
+    let w = width / v.scale;
+    if b.is_plain() && b.form == Form::Ellipse {
+        let (r, m) = (b.r, b.middle());
+        let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
+        let n = 96;
+        let pts: Vec<Point<Pixels>> = (0..n)
+            .map(|i| {
+                let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                lp(v, (m.0 + rx * a.cos(), m.1 + ry * a.sin()))
+            })
+            .collect();
+        if let Some(p) = path_of(&pts, true, w) {
+            window.paint_path(p, col);
+        }
+        return;
+    }
+    if b.is_plain() {
+        let r = lrect(v, b.r.inflate(width / 2.0));
+        window.paint_quad(quad(r, px(0.), hsla(0., 0., 0., 0.), px(w), col, BorderStyle::Solid));
+        return;
+    }
+    // (by the nonzero rule, as the file fills: the toolkit's own is even-odd, which leaves a gap where two parts overlap)
+    let filled = |window: &mut Window, rings: &[Vec<PtF>], col: Hsla| {
+        let mut pb = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions { fill_rule: FillRule::NonZero }));
+        for ring in rings {
+            pb.add_polygon(&ring.iter().map(|p| lp(v, *p)).collect::<Vec<_>>(), true);
+        }
+        if let Ok(p) = pb.build() {
+            window.paint_path(p, col);
+        }
+    };
+    if let Some((rings, ground)) = b.ground_area() {
+        filled(window, &rings, hsla_of(ground, 1.0));
+    }
+    let paint = hsla_of(b.look.paint.unwrap_or(color), 1.0);
+    match b.inside(width) {
+        Some(Inside::Area(rings)) => filled(window, &rings, paint),
+        // (a few lines to a path: the toolkit counts a path's corners in 16 bits)
+        Some(Inside::Lines { lines, width }) => lines.chunks(16).for_each(|c| strokes(window, v, c.iter().map(Vec::as_slice), width, true, paint)),
+        Some(Inside::Dots { at, r }) => at.iter().for_each(|p| dot(window, lp(v, *p), r / v.scale, paint)),
+        None => {}
+    }
+    match b.border(width) {
+        Pieces::Solid => {
+            let (rings, lines) = b.edges();
+            let mut path = PathBuilder::stroke(px(w));
+            for (line, closed) in rings.iter().map(|r| (r, true)).chain(lines.iter().map(|l| (l, false))) {
+                path.add_polygon(&line.iter().map(|p| lp(v, *p)).collect::<Vec<_>>(), closed);
+            }
+            if let Ok(p) = path.build() {
+                window.paint_path(p, col);
+            }
+        }
+        Pieces::Dashes(dashes) => strokes(window, v, dashes.iter().map(Vec::as_slice), width, false, col),
+        Pieces::Dots(dots) => dots.iter().for_each(|p| dot(window, lp(v, *p), w / 2.0, col)),
+    }
+}
+
 fn dot(window: &mut Window, c: Point<Pixels>, r: f32, col: Hsla) {
     let r = px(r.max(0.5));
     window.paint_quad(fill(Bounds::new(point(c.x - r, c.y - r), size(r * 2.0, r * 2.0)), col).corner_radii(r));
@@ -752,7 +1188,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{Annot, CensorMode, FRect, Kind, Rect, Source};
-    use crate::annot::model::Tool;
+    use crate::annot::model::{Color, Tool};
     use crate::snip::frame::Frame;
 
     fn sources() -> Vec<Source> {
@@ -804,6 +1240,67 @@ mod tests {
         a.doc.delete_selected();
         a.refresh_patches(&src);
         assert!(a.patches.is_empty());
+    }
+
+    #[test]
+    fn the_tools_key_lets_go_of_the_arrow_before_the_next_ones_colour() {
+        let mut a = Annot::new(Rect::new(0, 0, 400, 400), Rect::new(0, 0, 500, 500), 1.0);
+        let (red, blue) = (Color(255, 0, 0), Color(0, 0, 255));
+        let arrow = |a: &mut Annot, y: f32| {
+            a.gesture.press_counted(&mut a.doc, (50.0, y), false, 1);
+            a.gesture.released(&mut a.doc, (200.0, y), false);
+        };
+        a.pick_tool(Tool::Arrow);
+        a.doc.set_color(red);
+        arrow(&mut a, 50.0);
+        a.panel = Some(super::Options::Line);
+        a.pick_tool(Tool::Arrow);
+        assert!(a.doc.selected.is_none() && a.panel.is_none());
+        a.doc.set_color(blue);
+        arrow(&mut a, 150.0);
+        assert_eq!(a.doc.items.iter().map(|i| i.color).collect::<Vec<_>>(), [red, blue]);
+        // the select tool keeps it, to go on with
+        a.pick_tool(Tool::Select);
+        assert_eq!(a.doc.selected, Some(a.doc.items[1].id));
+    }
+
+    #[test]
+    fn the_shape_button_opens_the_picker_and_a_choice_closes_it_and_escape_closes_only_it() {
+        let mut a = Annot::new(Rect::new(0, 0, 400, 300), Rect::new(0, 0, 1920, 1080), 1.0);
+        a.picker_button();
+        assert_eq!((a.doc.tool, a.panel), (Tool::Shape, Some(super::Options::Shapes)));
+        a.picker_button();
+        assert_eq!(a.panel, None, "the same button again");
+        a.picker_button();
+        assert!(a.escape() && a.panel.is_none() && a.doc.tool == Tool::Shape);
+        assert!(!a.escape(), "now the snip");
+        // a selected triangle stays one when another shape is chosen
+        let it = a.doc.new_item(Kind::shape(FRect { l: 10.0, t: 10.0, r: 90.0, b: 90.0 }, a.doc.shape, 1.0));
+        let id = a.doc.add(it.clone());
+        a.doc.selected = Some(id);
+        a.picker_button();
+        a.choose_shape(crate::annot::shapes::entry_named("hexagon").unwrap());
+        assert_eq!((a.panel, a.doc.selected, a.doc.shape.id), (None, None, "hexagon"));
+        assert_eq!(a.doc.item(id), Some(&it));
+        // the key picks the tool without the picker
+        a.pick_tool(Tool::Rect);
+        a.pick_tool(Tool::Shape);
+        assert_eq!((a.panel, a.doc.shape.id), (None, "hexagon"));
+    }
+
+    #[test]
+    fn escape_drops_the_drag_then_closes_the_line_options_then_lets_go_of_the_line() {
+        let mut a = Annot::new(Rect::new(0, 0, 400, 400), Rect::new(0, 0, 500, 500), 1.0);
+        a.doc.tool = Tool::Arrow;
+        a.gesture.press_counted(&mut a.doc, (50.0, 50.0), false, 1);
+        a.gesture.released(&mut a.doc, (200.0, 50.0), false);
+        assert!(a.doc.selected.is_some());
+        a.panel = Some(super::Options::Line);
+        a.gesture.press_counted(&mut a.doc, (200.0, 50.0), false, 1);
+        assert!(a.escape() && !a.gesture.active() && a.panel.is_some(), "the drag");
+        assert!(a.escape() && a.panel.is_none() && a.doc.selected.is_some(), "the panel, and nothing else");
+        assert!(a.escape() && a.doc.selected.is_none());
+        assert!(!a.escape(), "now the snip");
     }
 
     #[test]

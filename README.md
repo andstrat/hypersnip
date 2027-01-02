@@ -26,9 +26,42 @@ are planned. It can already record short GIF clips (described below); longer rec
 * Sub folders: Settings can sort saved snips and GIFs into folders inside the save folder by a pattern such as `%y-%mo` or
   `%y\%mon` (date and time, running number, random, computer and user name; an Insert menu lists them). Off by default.
 * Annotate before copying: after a region (or window, or screen) is chosen it stays editable (handles, drag to move) and a bar
-  appears beside it: select, arrow, line, rectangle, ellipse, text, pencil, marker, numbered marker, censor (pixelate / blur / solid),
-  spotlight, crop, colour picker, fill; colours, three sizes, undo / redo, copy, save. Keys: X A L R O T P M N B G E H C I S F pick a tool,
+  appears beside it: select, arrow, line, rectangle, ellipse, shapes, text, pencil, marker, numbered marker, censor (pixelate / blur / solid),
+  spotlight, crop, colour picker, fill; colours, three sizes, undo / redo, copy, save. Keys: X A L R O U T P M N B G E H C I S F pick a tool,
   Ctrl+Z / Ctrl+Shift+Z, Ctrl+C, Ctrl+S, Enter (copy, or copy and save per the setting), Delete, Shift (straight lines, squares), Esc.
+  Lines and arrows can be straight, stepped (elbow) or curved, solid, dashed or dotted, with an arrow, an open arrow, a hollow
+  triangle, a diamond (filled or hollow), a circle or a bar (T) at either end: the line button at the end of the bar's first row
+  opens the choices. They apply to the selected line and to the next ones of that tool, until the snip ends. Drag the small dot in the middle of a
+  line to bend it, double-click a bend to remove it; an elbow has its middle segment to drag. A new line stays selected, so it
+  can be bent, recoloured and resized at once; press A or L again, or click beside it, before choosing a colour for the next one.
+  Rectangles can have a solid, dashed or dotted border, rounded corners and a fill: hachure, solid, zigzag, cross-hatch, dots,
+  sunburst, dashed or zigzag lines, in the border's colour or one of its own (picking a colour turns on hachure). The rectangle
+  button at the end of the bar's first row opens the choices; they apply to the selected rectangle and to the next ones, until the
+  snip ends. A new rectangle stays selected like a line, so press R again, or click beside it, before choosing for the next one.
+  Drag the dot inside its top-left corner to set any corner radius. A filled rectangle is picked by its inside too, an unfilled one
+  by its border or its text. A solid fill at full opacity also stays hidden in a magnifying glass.
+  Drag the round handle outside the top side to turn a rectangle (Shift: steps of 15 degrees); its eight handles turn with it, and
+  resizing keeps the opposite side or corner in place. The panel also sets the opacity (10 to 100 %), which fades the rectangle as
+  one, and moves it to the back, one step back, one step forward or to the front. It steps past the drawings it overlaps, but never
+  across a pasted piece, cut, eraser stroke or magnifying glass that overlaps it, nor across a background fill.
+  Double-click a rectangle (select or rectangle tool) to type into it, with the same keys as a text. The text wraps inside the
+  border and turns with the rectangle; one higher than the box reaches past it. The panel sets its font (Segoe UI, Segoe Print,
+  Consolas, Georgia), its size (S, M, L, XL; the bar's three sizes set only the border) and where it stands: left, centre or right,
+  top, middle or bottom. It takes the border's colour, black or white on a solid fill of that same colour, and gets a thin edge over
+  an open pattern. Markdown and the style buttons work in it when markdown is on in Settings. Emptying it keeps the rectangle.
+  Ellipses have the same choices as rectangles (but no corners), can be turned and take text; they keep their own choices, and a
+  new one stays selected. A background colour, for rectangles, ellipses and shapes alike, lies under the fill pattern or alone.
+  The Shapes tool (U) draws 105 shapes in four groups: Basic (triangles, polygons, plus, frame,
+  can and cube), Arrows (27 block and curved arrows), Flowchart (28 symbols) and Call-outs. A click on its button in the bar opens
+  the picker, and the button shows the shape the next drag draws (a triangle at first); the key U picks the tool without opening
+  it. Choosing another shape leaves the ones already drawn as they are. Shapes have the rectangle's border, fill, colours,
+  opacity, layer, turning and text (which stands where PowerPoint puts it, and is never mirrored); only rectangular ones have
+  corners to round.
+  Call-outs are speech bubbles (rectangle, rounded, oval, cloud), lines with a leader of one to three segments, with a border, an
+  accent bar, both or neither, and a folded corner. A new one points to the lower left, or where the snip has room: drag the
+  diamond handle at its tip onto what it is about. The tip moves and turns with the box and stays put when the box is resized.
+  It is picked by its body, tail, leader or bar, not by the space between. A call-out without a border shows a thin edge while
+  you work on it, which is not in the picture.
   To rearrange the picture, drag an area with the cut-out tool (X) and drag it elsewhere, or Ctrl+X / Ctrl+C / Ctrl+V it (a
   selected piece too; Delete empties the area). The eraser (E) brushes over picture and drawings, its size set by the three sizes.
   Both leave the colour around the place, and everything stays inside the snip. The fill tool (F) recolours a background: a click

@@ -8,10 +8,13 @@
 //! scale of the monitor the snip began on, and the three sizes of the tool bar are multiples of it, so a stroke looks the same size on
 //! the screen it was drawn on and is exactly that many pixels in the file.
 
+use super::boxed::{BoxChoice, BoxLook, Boxed, CORNERS};
+use super::shapes::{self, Entry, Form};
 use super::edit::Editor;
 use super::input::Move;
+use super::line::{self, Choice, Head, Look, Shape};
 use super::markup::{self, Button};
-use super::text_layout::{self, Layout, Setting};
+use super::text_layout::{self, Layout, Setting, TextFont};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -97,6 +100,8 @@ pub enum Tool {
     Line,
     Rect,
     Ellipse,
+    /// The shapes and call-outs of the picker.
+    Shape,
     Text,
     Pencil,
     Marker,
@@ -113,7 +118,7 @@ pub enum Tool {
 
 impl Tool {
     /// The bar's order.
-    pub const ALL: [Tool; 17] = [Tool::Select, Tool::Area, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Lens, Tool::Eraser, Tool::Fill, Tool::Spotlight, Tool::Crop, Tool::Picker];
+    pub const ALL: [Tool; 18] = [Tool::Select, Tool::Area, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Shape, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Lens, Tool::Eraser, Tool::Fill, Tool::Spotlight, Tool::Crop, Tool::Picker];
 
     /// The single letter that picks it.
     pub fn letter(self) -> char {
@@ -124,6 +129,7 @@ impl Tool {
             Tool::Line => 'L',
             Tool::Rect => 'R',
             Tool::Ellipse => 'O',
+            Tool::Shape => 'U',
             Tool::Text => 'T',
             Tool::Pencil => 'P',
             Tool::Marker => 'M',
@@ -177,10 +183,10 @@ impl PartialEq for Bitmap {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    Arrow { a: PtF, b: PtF },
-    Line { a: PtF, b: PtF },
-    Rect(FRect),
-    Ellipse(FRect),
+    Arrow(Shape),
+    Line(Shape),
+    /// A rectangle, an ellipse or a shape: what differs is its form.
+    Boxed(Boxed),
     /// `at` is the top-left of the letters' box. `width`: lines wrap there; with `fixed` (the user dragged it) the box is that wide,
     /// else it is as wide as its lines. `md` and `bg`: markdown and the filled background, as chosen when it was made. `layout` is
     /// derived from the others (see [`Item::relayout`]).
@@ -204,6 +210,32 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// An arrow as the tool starts out; [`Doc::new_item`] gives it the document's choices.
+    pub fn arrow(a: PtF, b: PtF) -> Kind {
+        Kind::Arrow(Shape::new(a, b, Look::of(Tool::Arrow)))
+    }
+
+    /// A line as the tool starts out; [`Doc::new_item`] gives it the document's choices.
+    pub fn line(a: PtF, b: PtF) -> Kind {
+        Kind::Line(Shape::new(a, b, Look::of(Tool::Line)))
+    }
+
+    /// A rectangle as the tool starts out; [`Doc::new_item`] gives it the document's choices.
+    pub fn rect(r: FRect) -> Kind {
+        Kind::Boxed(Boxed::new(r))
+    }
+
+    pub fn ellipse(r: FRect) -> Kind {
+        Kind::Boxed(Boxed::of(Tool::Ellipse, Form::Ellipse, r))
+    }
+
+    /// A shape of the picker, its corners as the entry has them (`unit`: `Doc::unit`).
+    pub fn shape(r: FRect, entry: &Entry, unit: f32) -> Kind {
+        let mut b = Boxed::of(Tool::Shape, entry.form, r);
+        b.look.radius = if entry.rounded { CORNERS[2] * unit } else { 0.0 };
+        Kind::Boxed(b)
+    }
+
     /// A text that wraps at `width`; [`Doc::new_item`] gives it the document's markdown and background choice.
     pub fn text(at: PtF, text: &str, width: f32) -> Kind {
         Kind::Text { at, text: text.to_string(), width, fixed: false, md: false, bg: false, layout: Arc::default() }
@@ -217,7 +249,8 @@ impl Kind {
     /// What hides or replaces a part of the picture. A magnifying glass reads the picture with all of these applied, the later ones
     /// too: enlarged, a part of what was hidden would otherwise show beside it.
     pub fn hides(&self) -> bool {
-        matches!(self, Kind::Censor { .. } | Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_) | Kind::Recolour { .. })
+        // (people black something out with a solid box: enlarged, it must not come back either)
+        matches!(self, Kind::Censor { .. } | Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_) | Kind::Recolour { .. }) || matches!(self, Kind::Boxed(b) if b.solid() && b.look.opacity == 100)
     }
 
     /// Pieces, fills, eraser strokes and magnifying glasses change the picture itself: they cover whatever was there before them.
@@ -229,6 +262,56 @@ impl Kind {
     pub fn is_picture(&self) -> bool {
         self.covers() || matches!(self, Kind::Censor { .. } | Kind::Recolour { .. })
     }
+}
+
+/// Where a rectangle is moved in the order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Back,
+    Backward,
+    Forward,
+    Front,
+}
+
+impl Layer {
+    pub const ALL: [Layer; 4] = [Layer::Back, Layer::Backward, Layer::Forward, Layer::Front];
+}
+
+/// The items with the rectangle `id` moved `to`, or `None` when it cannot go that way. The list's order is the paint order, and the
+/// rules of [`paint_order`] and [`dim_at`] read it together with the ids, which tell age. So a rectangle only moves past drawings it
+/// touches, and never across what covers or recolours the picture where it lies: its older id would read as hidden there. (Every
+/// background fill stops it: moved under one, it could not be picked up again.) Censors stay under the drawings.
+fn reordered(items: &[Item], id: u32, to: Layer) -> Option<Vec<Item>> {
+    let order = paint_order(items);
+    let at = order.iter().position(|i| i.id == id)?;
+    let mine = parts_of(order[at]);
+    let back = matches!(to, Layer::Back | Layer::Backward);
+    let beyond: Box<dyn Iterator<Item = &&Item>> = if back { Box::new(order[..at].iter().rev()) } else { Box::new(order[at + 1..].iter()) };
+    let mut past = None;
+    for it in beyond {
+        let touches = touch(&parts_of(it), &mine);
+        if matches!(it.kind, Kind::Recolour { .. }) || (it.kind.covers() && touches) {
+            break;
+        }
+        if touches && !it.kind.is_picture() {
+            past = Some(it.id);
+            if matches!(to, Layer::Backward | Layer::Forward) {
+                break;
+            }
+        }
+    }
+    let past = past?;
+    let mut out = items.to_vec();
+    let moved = out.remove(out.iter().position(|i| i.id == id)?);
+    let ix = out.iter().position(|i| i.id == past)?;
+    out.insert(if back { ix } else { ix + 1 }, moved);
+    // (a censor that lay under it must not come over it)
+    let censors_below = |list: &[Item]| {
+        let order = paint_order(list);
+        let at = order.iter().position(|i| i.id == id).unwrap_or(0);
+        order[..at].iter().filter(|i| matches!(i.kind, Kind::Censor { .. }) && touch(&parts_of(i), &mine)).map(|i| i.id).collect::<Vec<_>>()
+    };
+    (censors_below(items) == censors_below(&out)).then_some(out)
 }
 
 /// The order the items are drawn in, on the screen and in the file: the order they were made in, except that a censor goes under the
@@ -408,6 +491,22 @@ fn arrow_parts(a: PtF, b: PtF, width: f32) -> Vec<Part> {
     vec![Part::Stroke(a, s.shaft_end, width / 2.0), Part::Area(head.inflate(width / 4.0))]
 }
 
+/// A line or an arrow with its ends. (A dashed one whole: a fill that came into its gaps would look like damage.)
+fn line_parts(s: &Shape, width: f32) -> Vec<Part> {
+    let d = line::drawn(s, width);
+    let mut parts: Vec<Part> = d.shaft.windows(2).map(|w| Part::Stroke(w[0], w[1], width / 2.0)).collect();
+    parts.extend(d.heads.iter().map(|h| {
+        let (points, rim) = match h {
+            Head::Filled(v) => (v, line::rim(width) / 2.0),
+            Head::Hollow(v) => (v, line::thin(width) / 2.0),
+            Head::Open(v) => (v, width / 2.0),
+            Head::Disc(c, r) => return Part::Stroke(*c, *c, *r),
+        };
+        Part::Area(points.iter().fold(FRect::from_pts(points[0], points[0]), |r, p| r.union(&FRect::from_pts(*p, *p))).inflate(rim))
+    }));
+    parts
+}
+
 /// A freehand line as it is drawn: rounded through the middles of its segments (see `raster`), cut into straight pieces.
 fn freehand_parts(v: &[PtF], half: f32) -> Vec<Part> {
     let line = |a: PtF, b: PtF| Part::Stroke(a, b, half);
@@ -434,23 +533,59 @@ fn freehand_parts(v: &[PtF], half: f32) -> Vec<Part> {
     out
 }
 
+/// A filled call-out: its body whole, and its tail and leader by themselves, so that a background fill between body and tip is not
+/// held back.
+fn callout_parts(b: &Boxed, half: f32) -> Vec<Part> {
+    let g = b.geometry();
+    let box_of = |v: &[PtF]| v.iter().map(|p| b.to_picture(*p)).map(|p| FRect::from_pts(p, p)).reduce(|a, p| a.union(&p));
+    let mut parts: Vec<Part> = g.body.as_deref().and_then(box_of).map(|r| Part::Area(r.inflate(half))).into_iter().collect();
+    // (the cloud's puffs, its tail: small circles)
+    parts.extend(g.rings.iter().skip(1).filter_map(|r| box_of(r)).map(|r| Part::Area(r.inflate(half))));
+    let (rings, lines) = b.edges();
+    for v in rings.iter().map(|r| r.iter().chain(r.first()).copied().collect::<Vec<_>>()).chain(lines) {
+        parts.extend(v.windows(2).map(|w| Part::Stroke(w[0], w[1], half)));
+    }
+    // (a bubble's tail is a wedge: its inside is covered by strokes from the tip to its foot)
+    if let (Some(tip), Some(ring)) = (b.tip_at(), rings.first())
+        && let Some(at) = ring.iter().position(|p| (p.0 - tip.0).abs() < 0.5 && (p.1 - tip.1).abs() < 0.5)
+    {
+        let (a, z) = (ring[(at + ring.len() - 1) % ring.len()], ring[(at + 1) % ring.len()]);
+        let n = ((a.0 - z.0).hypot(a.1 - z.1) / half.max(1.0)).ceil().clamp(1.0, 400.0) as usize;
+        parts.extend((0..=n).map(|i| {
+            let t = i as f32 / n as f32;
+            Part::Stroke(tip, (a.0 + (z.0 - a.0) * t, a.1 + (z.1 - a.1) * t), half)
+        }));
+    }
+    parts
+}
+
 /// What the item paints.
 fn parts_of(it: &Item) -> Vec<Part> {
     let half = it.width / 2.0;
     match &it.kind {
-        Kind::Arrow { a, b } => arrow_parts(*a, *b, it.width),
-        Kind::Line { a, b } => vec![Part::Stroke(*a, *b, half)],
-        Kind::Rect(r) => {
-            let side = |l, t, r, b| Part::Area(FRect { l, t, r, b }.inflate(half));
-            vec![side(r.l, r.t, r.r, r.t), side(r.l, r.b, r.r, r.b), side(r.l, r.t, r.l, r.b), side(r.r, r.t, r.r, r.b)]
-        }
-        Kind::Ellipse(r) => {
-            const N: usize = 96;
-            let at = |i: usize| {
-                let a = i as f32 / N as f32 * std::f32::consts::TAU;
-                ((r.l + r.r + r.width() * a.cos()) / 2.0, (r.t + r.b + r.height() * a.sin()) / 2.0)
+        Kind::Arrow(s) | Kind::Line(s) => line_parts(s, it.width),
+        Kind::Boxed(b) => {
+            let sides = |v: &[PtF]| v.windows(2).map(|w| Part::Stroke(w[0], w[1], half)).collect::<Vec<_>>();
+            let closed = |v: &[PtF]| v.iter().chain(v.first()).copied().collect::<Vec<_>>();
+            // (a filled one whole, as a dashed line: a fill that came into its gaps would look like damage)
+            let mut parts: Vec<Part> = if b.filled() && b.form.is_callout() {
+                callout_parts(b, half)
+            } else if b.filled() {
+                vec![Part::Area(b.around().inflate(half))]
+            } else if b.is_plain() && b.form == Form::Rect {
+                let r = b.r;
+                let side = |l, t, r, b| Part::Area(FRect { l, t, r, b }.inflate(half));
+                vec![side(r.l, r.t, r.r, r.t), side(r.l, r.b, r.r, r.b), side(r.l, r.t, r.l, r.b), side(r.r, r.t, r.r, r.b)]
+            } else {
+                let (rings, lines) = b.edges();
+                rings.iter().flat_map(|r| sides(&closed(r))).chain(lines.iter().flat_map(|l| sides(l))).collect()
             };
-            (0..N).map(|i| Part::Stroke(at(i), at(i + 1), half)).collect()
+            if let Some(t) = b.text_box(it.width) {
+                let corners = [(t.l, t.t), (t.r, t.t), (t.r, t.b), (t.l, t.b)].map(|p| b.to_picture(p));
+                let first = FRect::from_pts(corners[0], corners[0]);
+                parts.push(Part::Area(corners.iter().fold(first, |a, p| a.union(&FRect::from_pts(*p, *p))).inflate(4.0)));
+            }
+            parts
         }
         Kind::Pencil(v) | Kind::Erase(v) => freehand_parts(v, half),
         Kind::Marker(v) => freehand_parts(v, half * MARKER_FACTOR),
@@ -525,10 +660,13 @@ pub const CODE_GROUND: f32 = 0.16;
 
 /// `typing`: markdown signs are shown. `blocks`: headers and bullets count.
 fn lay_out(source: &str, em: f32, width: Option<f32>, md: bool, typing: bool, blocks: bool) -> Arc<Layout> {
-    let Some(mut gdi) = crate::annot::gdi_text::Gdi::new() else { return Arc::default() };
-    let set = Setting { em: em.round().max(1.0), width, markdown: md };
-    let lines = if md { markup::parse(source, typing, blocks) } else { markup::plain(source) };
-    Arc::new(text_layout::layout(source, &lines, set, &mut gdi))
+    Arc::new(lay_out_in(source, Setting { em: em.round().max(1.0), width, markdown: md, font: TextFont::Normal }, typing, blocks))
+}
+
+fn lay_out_in(source: &str, set: Setting, typing: bool, blocks: bool) -> Layout {
+    let Some(mut gdi) = crate::annot::gdi_text::Gdi::new() else { return Layout::default() };
+    let lines = if set.markdown { markup::parse(source, typing, blocks) } else { markup::plain(source) };
+    text_layout::layout(source, &lines, set, &mut gdi)
 }
 
 /// The font size of a numbered marker's optional label, in device px.
@@ -559,6 +697,18 @@ impl Item {
     pub fn relayout(&mut self, typing: bool) {
         let em = self.width;
         match &mut self.kind {
+            // (a rectangle's `width` is its border's; its em is its own)
+            Kind::Boxed(b) => {
+                b.layout = if b.text.is_empty() && !typing {
+                    Arc::default()
+                } else {
+                    let wide = b.inner(em).width();
+                    let set = Setting { em: b.em.round().max(1.0), width: Some(wide), markdown: b.md, font: b.look.font };
+                    let mut layout = lay_out_in(&b.text, set, typing, true);
+                    layout.align(b.look.ha, wide);
+                    Arc::new(layout)
+                };
+            }
             Kind::Text { text, width, md, layout, .. } => *layout = lay_out(text, em, Some(*width), *md, typing, true),
             Kind::Number { label, md, layout, .. } => {
                 *layout = if label.is_empty() { Arc::default() } else { lay_out(label, step_label_font(em), None, *md, typing, false) };
@@ -571,7 +721,7 @@ impl Item {
     pub fn bounds(&self) -> FRect {
         let pad = match &self.kind {
             Kind::Marker(_) => self.width * MARKER_FACTOR / 2.0,
-            Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) | Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. } => 0.0,
+            Kind::Arrow(_) | Kind::Line(_) | Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) | Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. } => 0.0,
             Kind::Lens { .. } => lens_ring(self.width) / 2.0,
             _ => self.width / 2.0,
         };
@@ -581,8 +731,9 @@ impl Item {
             it.fold(FRect::from_pts(f, f), |acc, p| acc.union(&FRect::from_pts(*p, *p)))
         };
         let r = match &self.kind {
-            Kind::Arrow { a, b } | Kind::Line { a, b } => FRect::from_pts(*a, *b),
-            Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) => *r,
+            Kind::Arrow(s) | Kind::Line(s) => line_parts(s, self.width).iter().map(Part::bounds).fold(FRect::from_pts(s.a, s.b), |r, p| r.union(&p)),
+            Kind::Boxed(b) => b.around(),
+            Kind::Spotlight(r) => *r,
             Kind::Censor { r, .. } => *r,
             Kind::Text { at, width, fixed, bg, layout, .. } => {
                 let w = if *fixed { *width } else { layout.width.max(self.width * 0.5) };
@@ -610,24 +761,10 @@ impl Item {
     pub fn hit(&self, p: PtF, tol: f32) -> bool {
         let half = self.width / 2.0;
         match &self.kind {
-            Kind::Arrow { a, b } | Kind::Line { a, b } => dist_to_segment(p, *a, *b) <= half + tol,
+            Kind::Arrow(s) | Kind::Line(s) => s.hit(p, self.width, tol),
             // (an outline is picked on its border, so that an item inside a big rectangle can still be picked)
-            Kind::Rect(r) => {
-                let outer = r.inflate(half + tol);
-                let inner = r.inflate(-(half + tol));
-                outer.contains(p) && !(inner.width() > 0.0 && inner.height() > 0.0 && inner.contains(p))
-            }
-            Kind::Ellipse(r) => {
-                let (cx, cy) = ((r.l + r.r) / 2.0, (r.t + r.b) / 2.0);
-                let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
-                if rx <= 0.0 || ry <= 0.0 {
-                    return false;
-                }
-                // (the normalised radius, then back to pixels along the ray: close enough for a pick)
-                let k = (((p.0 - cx) / rx).powi(2) + ((p.1 - cy) / ry).powi(2)).sqrt();
-                let r_px = rx.min(ry);
-                (k - 1.0).abs() * r_px <= half + tol
-            }
+            // (a filled one is picked by its inside too, one with text by its text)
+            Kind::Boxed(b) => b.on_border(p, half + tol) || (b.filled() && b.contains(p)) || b.text_box(self.width).is_some_and(|t| t.contains(b.to_local(p))),
             Kind::Text { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => self.bounds().inflate(tol).contains(p),
             Kind::Piece { .. } | Kind::Fill(_) => self.bounds().contains(p),
             // (part of the picture: never picked up)
@@ -648,10 +785,9 @@ impl Item {
     pub fn moved(&self, d: PtF) -> Item {
         let mv = |p: PtF| (p.0 + d.0, p.1 + d.1);
         let kind = match &self.kind {
-            Kind::Arrow { a, b } => Kind::Arrow { a: mv(*a), b: mv(*b) },
-            Kind::Line { a, b } => Kind::Line { a: mv(*a), b: mv(*b) },
-            Kind::Rect(r) => Kind::Rect(r.translate(d)),
-            Kind::Ellipse(r) => Kind::Ellipse(r.translate(d)),
+            Kind::Arrow(s) => Kind::Arrow(s.translate(d)),
+            Kind::Line(s) => Kind::Line(s.translate(d)),
+            Kind::Boxed(b) => Kind::Boxed(b.translate(d)),
             Kind::Text { at, text, width, fixed, md, bg, layout } => {
                 Kind::Text { at: mv(*at), text: text.clone(), width: *width, fixed: *fixed, md: *md, bg: *bg, layout: layout.clone() }
             }
@@ -672,10 +808,11 @@ impl Item {
         Item { kind, ..self.clone() }
     }
 
-    /// What the item can be dragged by besides its body: the two ends of a line or an arrow, the eight handles of a rectangle.
-    pub fn grips(&self) -> Vec<(Grip, PtF)> {
+    /// What the item can be dragged by besides its body: the two ends of a line or an arrow and what it is bent by, the eight handles
+    /// of a rectangle. `unit`: see [`Doc::reach_unit`].
+    pub fn grips(&self, unit: f32) -> Vec<(Grip, PtF)> {
         match &self.kind {
-            Kind::Arrow { a, b } | Kind::Line { a, b } => vec![(Grip::Start, *a), (Grip::End, *b)],
+            Kind::Arrow(s) | Kind::Line(s) => [(Grip::Start, s.a), (Grip::End, s.b)].into_iter().chain(s.handles(unit)).collect(),
             Kind::Number { at, arrow: Some(tip), .. } => vec![(Grip::Start, *at), (Grip::End, *tip)],
             Kind::Text { bg, .. } => {
                 let b = self.bounds();
@@ -684,7 +821,18 @@ impl Item {
                 // (just outside the box, so that it does not lie on the last letter)
                 vec![(Grip::Width, (right + self.width * GRIP_OUT, (b.t + b.b) / 2.0))]
             }
-            Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) | Kind::Censor { r, .. } => handle_points(*r).into_iter().map(|(h, p)| (Grip::Edge(h), p)).collect(),
+            Kind::Boxed(b) => {
+                // (a call-out's tip first: lying on a handle it can still be taken away from it)
+                let tip = b.tip_at().filter(|_| b.form.is_callout()).map(|p| (Grip::Tip, p));
+                let mut out: Vec<(Grip, PtF)> = tip.into_iter().chain(handle_points(b.r).into_iter().map(|(h, p)| (Grip::Edge(h), b.to_picture(p)))).collect();
+                // (on the diagonal inside the top-left corner; a small rectangle has no room for it)
+                if b.form == Form::Rect && b.r.width().min(b.r.height()) >= ROUND_MIN * unit {
+                    let in_by = b.radius().max(ROUND_IN * unit);
+                    out.push((Grip::Round, b.to_picture((b.r.l + in_by, b.r.t + in_by))));
+                }
+                out
+            }
+            Kind::Spotlight(r) | Kind::Censor { r, .. } => handle_points(*r).into_iter().map(|(h, p)| (Grip::Edge(h), p)).collect(),
             _ => Vec::new(),
         }
     }
@@ -700,10 +848,8 @@ impl Item {
             return it;
         }
         let kind = match (&self.kind, grip) {
-            (Kind::Arrow { b, .. }, Grip::Start) => Kind::Arrow { a: if square { constrain_line(*b, p) } else { p }, b: *b },
-            (Kind::Arrow { a, .. }, Grip::End) => Kind::Arrow { a: *a, b: if square { constrain_line(*a, p) } else { p } },
-            (Kind::Line { b, .. }, Grip::Start) => Kind::Line { a: if square { constrain_line(*b, p) } else { p }, b: *b },
-            (Kind::Line { a, .. }, Grip::End) => Kind::Line { a: *a, b: if square { constrain_line(*a, p) } else { p } },
+            (Kind::Arrow(s), _) => Kind::Arrow(drag_shape(s, grip, p, square)),
+            (Kind::Line(s), _) => Kind::Line(drag_shape(s, grip, p, square)),
             (Kind::Number { n, arrow: Some(tip), label, md, layout, .. }, Grip::Start) => Kind::Number {
                 at: if square { constrain_line(*tip, p) } else { p },
                 n: *n,
@@ -720,8 +866,7 @@ impl Item {
                 md: *md,
                 layout: layout.clone(),
             },
-            (Kind::Rect(r), Grip::Edge(h)) => Kind::Rect(resize_rect(*r, h, p, square)),
-            (Kind::Ellipse(r), Grip::Edge(h)) => Kind::Ellipse(resize_rect(*r, h, p, square)),
+            (Kind::Boxed(b), Grip::Edge(h)) => Kind::Boxed(b.resized(h, p, square)),
             (Kind::Spotlight(r), Grip::Edge(h)) => Kind::Spotlight(resize_rect(*r, h, p, square)),
             (Kind::Censor { r, mode }, Grip::Edge(h)) => Kind::Censor { r: resize_rect(*r, h, p, square), mode: *mode },
             (k, _) => k.clone(),
@@ -730,13 +875,74 @@ impl Item {
     }
 }
 
+/// A rectangle's corner handle: only from this shorter side on, and at least this far in from the corner (logical px).
+const ROUND_MIN: f32 = 48.0;
+const ROUND_IN: f32 = 16.0;
+/// How far the rotation handle stands off the rectangle's side (logical px).
+const ROTATE_OUT: f32 = 24.0;
+/// Shift turns in steps of this many degrees.
+const ROTATE_STEP: f32 = 15.0;
+
+/// A rectangle's corner or rotation handle dragged from `from` to `p`. Both go by how far the pointer has come, so that nothing
+/// jumps at the first movement, wherever the handle stood.
+pub fn drag_box(item: &Item, grip: Grip, from: PtF, p: PtF, square: bool) -> Option<Item> {
+    let Kind::Boxed(b) = &item.kind else { return None };
+    let mut out = b.clone();
+    match grip {
+        Grip::Tip => {
+            let tip = b.tip_at()?;
+            out = b.with_tip((tip.0 + p.0 - from.0, tip.1 + p.1 - from.1));
+        }
+        Grip::Round => {
+            // (along the diagonal that goes from the top-left corner to the middle)
+            let along = |q: PtF| {
+                let q = b.to_local(q);
+                (q.0 - b.r.l + q.1 - b.r.t) / 2.0
+            };
+            out.look.radius = (b.radius() + along(p) - along(from)).clamp(0.0, b.r.width().min(b.r.height()) / 2.0);
+        }
+        Grip::Rotate => {
+            let m = b.middle();
+            let heading = |q: PtF| (q.1 - m.1).atan2(q.0 - m.0);
+            let mut angle = b.angle + heading(p) - heading(from);
+            if square {
+                let step = ROTATE_STEP.to_radians();
+                angle = (angle / step).round() * step;
+            }
+            out.angle = angle.rem_euclid(std::f32::consts::TAU);
+        }
+        _ => return None,
+    }
+    Some(Item { kind: Kind::Boxed(out), ..item.clone() })
+}
+
+fn drag_shape(s: &Shape, grip: Grip, p: PtF, square: bool) -> Shape {
+    match grip {
+        Grip::Start => Shape { a: if square { constrain_line(s.b, p) } else { p }, ..s.clone() },
+        Grip::End => Shape { b: if square { constrain_line(s.a, p) } else { p }, ..s.clone() },
+        _ => s.bent(grip, p),
+    }
+}
+
 /// Which part of an item or of the snip's rectangle is being dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grip {
+    /// A call-out's tip.
+    Tip,
     /// The right side of a text: how wide it is before it wraps.
     Width,
     Start,
     End,
+    /// A bend point of a line.
+    Bend(usize),
+    /// The middle of a part of a line: dragged, it becomes the bend point of this number.
+    NewBend(usize),
+    /// An elbow's middle segment.
+    Middle,
+    /// A rectangle's corner radius.
+    Round,
+    /// A rectangle's angle.
+    Rotate,
     Edge(Handle),
 }
 
@@ -1018,6 +1224,12 @@ pub struct Doc {
     /// 0, 1 or 2: the three sizes.
     pub size: usize,
     pub censor: CensorMode,
+    /// What the next arrow and the next line look like.
+    looks: [Look; 2],
+    /// What the next rectangle, ellipse and shape look like.
+    box_looks: [BoxLook; 3],
+    /// The entry of the picker chosen last: what the Shapes tool draws.
+    pub shape: &'static Entry,
     /// Whether consecutive numbered markers (`1 -> 2 -> 3`) are linked with dashed connector arrows.
     pub connect_steps: bool,
     /// The item being drawn now (not in `items` until the button comes up).
@@ -1062,6 +1274,9 @@ impl Doc {
             custom: None,
             size: 1,
             censor: CensorMode::Pixelate,
+            looks: [Look::of(Tool::Arrow), Look::of(Tool::Line)],
+            box_looks: [BoxLook::default(); 3],
+            shape: shapes::first_entry(),
             connect_steps: false,
             draft: None,
             crop_draft: None,
@@ -1245,7 +1460,24 @@ impl Doc {
     pub fn grip_at(&self, p: PtF) -> bool {
         let reach = 7.0 * self.reach_unit();
         let selected = self.selected.and_then(|id| self.item(id));
-        selected.is_some_and(|it| it.grips().into_iter().any(|(_, q)| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) <= reach * reach))
+        selected.is_some_and(|it| self.grips_of(it).into_iter().any(|(_, q)| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) <= reach * reach))
+    }
+
+    /// The item's grips where they can be reached: a curve may swing out of the snip, or a line pass under one of the snip's own
+    /// handles, which come first. The handle that bends it then stands a little further inside; every other one is on its line.
+    pub fn grips_of(&self, it: &Item) -> Vec<(Grip, PtF)> {
+        let (sel, unit) = (self.sel_f(), self.reach_unit());
+        let s = sel.inflate(-(20.0 * unit).min(sel.width() / 2.0).min(sel.height() / 2.0));
+        let reachable = |p: PtF| sel.contains(p) && (self.zoom > 1.0 || self.sel_handle_at(p).is_none());
+        let inside = |(g, p): (Grip, PtF)| if matches!(g, Grip::NewBend(_) | Grip::Tip) && !reachable(p) { (g, (p.0.clamp(s.l, s.r), p.1.clamp(s.t, s.b))) } else { (g, p) };
+        let mut out: Vec<(Grip, PtF)> = it.grips(unit).into_iter().map(inside).collect();
+        if let Kind::Boxed(b) = &it.kind {
+            // (outside the top side; else, where that cannot be reached, outside the bottom one, else inside the top one)
+            let (x, out_by) = (b.middle().0, ROTATE_OUT * unit);
+            let places = [(x, b.r.t - out_by), (x, b.r.b + out_by), (x, b.r.t + out_by)].map(|p| b.to_picture(p));
+            out.push((Grip::Rotate, places.into_iter().find(|p| reachable(*p)).unwrap_or(places[2])));
+        }
+        out
     }
 
     /// The state of the background switch, `None` when there is none: the selected text's, else what the next text gets.
@@ -1271,7 +1503,7 @@ impl Doc {
         let reach = 7.0 * self.reach_unit();
         let it = self.selected.and_then(|id| self.item(id))?;
         let near = |q: PtF| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) <= reach * reach;
-        it.grips().into_iter().any(|(g, q)| g == Grip::Width && near(q)).then_some(it.id)
+        it.grips(self.reach_unit()).into_iter().any(|(g, q)| g == Grip::Width && near(q)).then_some(it.id)
     }
 
     /// Whether `p` is inside the text or marker label that is being typed.
@@ -1280,6 +1512,13 @@ impl Doc {
         match &it.kind {
             Kind::Text { .. } => it.bounds().inflate(2.0 * self.reach_unit()).contains(p),
             Kind::Number { at, label, layout, .. } => step_label_pill(*at, it.width, label, layout.width, true).is_some_and(|r| r.contains(p)),
+            // (inside the border; the border and the handles end the typing and are dragged)
+            Kind::Boxed(b) => {
+                let q = b.to_local(p);
+                let in_by = it.width / 2.0 + self.tolerance();
+                let inside = if b.form == Form::Rect { b.r.inflate(-in_by).contains(q) } else { b.in_body(p) && !b.on_border(p, in_by) };
+                inside || b.text_box(it.width).is_some_and(|t| t.contains(q))
+            }
             _ => false,
         }
     }
@@ -1287,9 +1526,10 @@ impl Doc {
     /// The source position of the open text's letter boundary nearest to `p`.
     pub fn text_position(&self, p: PtF) -> Option<usize> {
         let it = self.editing().and_then(|id| self.item(id))?;
-        let (origin, layout) = match &it.kind {
-            Kind::Text { at, layout, .. } => (*at, layout),
-            Kind::Number { at, layout, .. } => ((at.0 + it.width * 1.35, at.1 - layout.height / 2.0), layout),
+        let (origin, layout, p) = match &it.kind {
+            Kind::Text { at, layout, .. } => (*at, layout, p),
+            Kind::Number { at, layout, .. } => ((at.0 + it.width * 1.35, at.1 - layout.height / 2.0), layout, p),
+            Kind::Boxed(b) => (b.text_origin(it.width), &b.layout, b.to_local(p)),
             _ => return None,
         };
         Some(layout.position_at(p.0 - origin.0.round(), p.1 - origin.1.round()))
@@ -1345,11 +1585,35 @@ impl Doc {
         match &mut kind {
             Kind::Text { md, bg, .. } => (*md, *bg) = (self.markdown, self.background),
             Kind::Number { md, .. } => *md = self.markdown,
+            Kind::Arrow(s) => s.look = self.looks[0],
+            Kind::Line(s) => s.look = self.looks[1],
+            Kind::Boxed(b) => {
+                // (a shape's corners are its own, from its entry)
+                let radius = b.look.radius;
+                b.look = box_ix(b.tool).map_or(b.look, |i| self.box_looks[i]);
+                if b.tool == Tool::Shape {
+                    b.look.radius = radius;
+                }
+                (b.em, b.md) = (b.look.size.em(self.unit), self.markdown);
+            }
             _ => {}
         }
         let mut item = Item { id, kind, color, width: self.new_width() };
         item.relayout(false);
         item
+    }
+
+    /// Takes a bend point out of the line `id`, as one history step. False when `grip` is not one.
+    pub fn remove_bend(&mut self, id: u32, grip: Grip) -> bool {
+        let Grip::Bend(ix) = grip else { return false };
+        if !matches!(self.item(id).map(|i| &i.kind), Some(Kind::Arrow(s) | Kind::Line(s)) if ix < s.bends.len()) {
+            return false;
+        }
+        self.push_undo();
+        if let Some(Item { kind: Kind::Arrow(s) | Kind::Line(s), .. }) = self.item_mut(id) {
+            s.bends.remove(ix);
+        }
+        true
     }
 
     /// A new item with the current style, not yet in the list (for a draft). Ids come from the document so they stay unique.
@@ -1537,6 +1801,116 @@ impl Doc {
         }
     }
 
+    /// The choices of the line options: the selected line's, else what the tool draws next; `None` where there are no lines.
+    pub fn line_look(&self) -> Option<Look> {
+        match self.selected.and_then(|id| self.item(id)).map(|i| &i.kind) {
+            Some(Kind::Arrow(s) | Kind::Line(s)) => Some(s.look),
+            _ => Some(self.looks[look_ix(self.tool)?]),
+        }
+    }
+
+    /// A line option was chosen: for the selected line, and for the lines drawn with the same tool from now on.
+    pub fn choose_line(&mut self, choice: Choice) {
+        let line = self.selected.and_then(|id| self.item(id)).filter(|i| matches!(i.kind, Kind::Arrow(_) | Kind::Line(_)));
+        let (id, tool) = (line.map(|i| i.id), line.map_or(self.tool, |i| tool_of(&i.kind)));
+        let Some(ix) = look_ix(tool) else { return };
+        let Some(now) = self.line_look() else { return };
+        self.looks[ix] = self.looks[ix].with(choice);
+        if let Some(id) = id
+            && !now.has(choice)
+        {
+            self.push_undo();
+            if let Some(Item { kind: Kind::Arrow(s) | Kind::Line(s), .. }) = self.item_mut(id) {
+                s.look = now.with(choice);
+            }
+        }
+    }
+
+    /// The selected rectangle, ellipse or shape.
+    fn selected_box(&self) -> Option<&Boxed> {
+        match &self.item(self.selected?)?.kind {
+            Kind::Boxed(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The choices of the options: the selected drawing's, else what the tool draws next; `None` where there are none.
+    pub fn box_look(&self) -> Option<BoxLook> {
+        match self.selected_box() {
+            Some(b) => Some(b.look),
+            None => box_ix(self.tool).map(|i| self.box_looks[i]),
+        }
+    }
+
+    /// Whether the options have corners to offer: only a rectangle's outline has them.
+    pub fn corners_offered(&self) -> bool {
+        match self.selected_box() {
+            Some(b) => b.form == Form::Rect,
+            None => self.tool == Tool::Rect,
+        }
+    }
+
+    /// An option was chosen: for the selected drawing, and for what the tool that drew it draws from now on (a shape's corners are
+    /// its own).
+    pub fn choose_box(&mut self, choice: BoxChoice) {
+        if self.box_look().is_none() {
+            return;
+        }
+        let corners = matches!(choice, BoxChoice::Corners(_));
+        if corners && !self.corners_offered() {
+            return;
+        }
+        let tool = self.selected_box().map_or(self.tool, |b| b.tool);
+        if let Some(i) = box_ix(tool)
+            && !(corners && tool == Tool::Shape)
+        {
+            self.box_looks[i] = self.box_looks[i].with(choice, self.unit);
+        }
+        let Some(id) = self.selected else { return };
+        let Some(b) = self.selected_box() else { return };
+        let look = b.look.with(choice, self.unit);
+        if look == b.look {
+            return;
+        }
+        self.step_for(id);
+        let (typing, unit) = (self.editing() == Some(id), self.unit);
+        if let Some(i) = self.item_mut(id) {
+            if let Kind::Boxed(b) = &mut i.kind {
+                (b.look, b.em) = (look, look.size.em(unit));
+            }
+            i.relayout(typing);
+        }
+    }
+
+    /// What a double click types into with the current tool: the Select tool opens any, the Rectangle tool its rectangles, the
+    /// Ellipse and Shapes tools ellipses and shapes.
+    fn types_into(&self, b: &Boxed) -> bool {
+        match self.tool {
+            Tool::Select => true,
+            Tool::Rect => b.tool == Tool::Rect,
+            Tool::Ellipse | Tool::Shape => b.tool != Tool::Rect,
+            _ => false,
+        }
+    }
+
+    /// The drawing a double click at `p` types into: the one that is hit on top, or, where nothing is hit, the topmost around `p`.
+    pub fn box_at(&self, p: PtF) -> Option<u32> {
+        let tol = self.tolerance();
+        let open = |(ix, i): (usize, &Item)| (matches!(&i.kind, Kind::Boxed(b) if self.types_into(b)) && !self.filled_over(ix)).then_some(i.id);
+        match self.items.iter().enumerate().rev().find(|(_, i)| i.hit(p, tol)) {
+            Some(hit) => open(hit),
+            None => self.items.iter().enumerate().rev().filter(|(_, i)| matches!(&i.kind, Kind::Boxed(b) if b.in_body(p))).find_map(open),
+        }
+    }
+
+    /// Moves the selected drawing in the order, as one step.
+    pub fn reorder(&mut self, to: Layer) {
+        let Some(id) = self.selected.filter(|_| self.selected_box().is_some()) else { return };
+        let Some(items) = reordered(&self.items, id, to) else { return };
+        self.step_for(id);
+        self.items = items;
+    }
+
     pub fn set_censor_mode(&mut self, m: CensorMode) {
         self.censor = m;
         if let Some(id) = self.selected
@@ -1609,6 +1983,7 @@ impl Doc {
         let editor = match self.item(id).map(|i| &i.kind) {
             Some(Kind::Text { text, .. }) => Editor::new(text, false),
             Some(Kind::Number { label, .. }) => Editor::new(label, true),
+            Some(Kind::Boxed(b)) => Editor::new(&b.text, false),
             _ => return,
         };
         self.push_undo();
@@ -1632,6 +2007,7 @@ impl Doc {
         match &mut i.kind {
             Kind::Text { text, .. } => *text = now,
             Kind::Number { label, .. } => *label = now,
+            Kind::Boxed(b) => b.text = now,
             _ => return false,
         }
         i.relayout(true);
@@ -1651,6 +2027,7 @@ impl Doc {
         match self.item(self.editing()?)?.kind {
             Kind::Text { md: true, .. } => Some(true),
             Kind::Number { md: true, .. } => Some(false),
+            Kind::Boxed(ref b) if b.md => Some(true),
             _ => None,
         }
     }
@@ -1701,6 +2078,7 @@ impl Doc {
     fn open_layout(&self) -> Option<Arc<Layout>> {
         match &self.item(self.editing()?)?.kind {
             Kind::Text { layout, .. } | Kind::Number { layout, .. } => Some(layout.clone()),
+            Kind::Boxed(b) => Some(b.layout.clone()),
             _ => None,
         }
     }
@@ -1747,9 +2125,15 @@ impl Doc {
             {
                 label.clear();
             }
+            // (a rectangle stays; blanks left in it are no text, and no step)
+            if let Kind::Boxed(b) = &mut i.kind
+                && b.text.trim().is_empty()
+            {
+                b.text.clear();
+            }
             i.relayout(false);
         }
-        if matches!(self.item(id).map(|i| &i.kind), Some(Kind::Number { .. })) {
+        if matches!(self.item(id).map(|i| &i.kind), Some(Kind::Number { .. } | Kind::Boxed(_))) {
             self.drop_unchanged_step(id);
             return;
         }
@@ -1778,13 +2162,31 @@ impl Doc {
     }
 }
 
+/// Where [`Doc`] keeps the tool's line options.
+fn look_ix(tool: Tool) -> Option<usize> {
+    match tool {
+        Tool::Arrow => Some(0),
+        Tool::Line => Some(1),
+        _ => None,
+    }
+}
+
+/// Where [`Doc`] keeps the tool's options of rectangles, ellipses and shapes.
+fn box_ix(tool: Tool) -> Option<usize> {
+    match tool {
+        Tool::Rect => Some(0),
+        Tool::Ellipse => Some(1),
+        Tool::Shape => Some(2),
+        _ => None,
+    }
+}
+
 /// The tool whose items are of this kind (a size change picks the width by it).
 pub fn tool_of(k: &Kind) -> Tool {
     match k {
-        Kind::Arrow { .. } => Tool::Arrow,
-        Kind::Line { .. } => Tool::Line,
-        Kind::Rect(_) => Tool::Rect,
-        Kind::Ellipse(_) => Tool::Ellipse,
+        Kind::Arrow(_) => Tool::Arrow,
+        Kind::Line(_) => Tool::Line,
+        Kind::Boxed(b) => b.tool,
         Kind::Text { .. } => Tool::Text,
         Kind::Pencil(_) => Tool::Pencil,
         Kind::Marker(_) => Tool::Marker,
@@ -1801,6 +2203,7 @@ pub fn tool_of(k: &Kind) -> Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annot::boxed::Pattern;
 
     fn doc() -> Doc {
         Doc::new(Rect::new(100, 100, 500, 400), Rect::new(0, 0, 1920, 1080), 1.0, Color(255, 0, 0))
@@ -1808,14 +2211,14 @@ mod tests {
 
     fn rect_item(d: &mut Doc, r: FRect) -> u32 {
         d.tool = Tool::Rect;
-        let it = d.new_item(Kind::Rect(r));
+        let it = d.new_item(Kind::rect(r));
         d.add(it)
     }
 
     #[test]
     fn the_tool_letters_are_the_ones_of_the_brief_and_unique() {
         let letters: String = Tool::ALL.iter().map(|t| t.letter()).collect();
-        assert_eq!(letters, "SXALROTPMNBGEFHCI");
+        assert_eq!(letters, "SXALROUTPMNBGEFHCI");
         for t in Tool::ALL {
             assert_eq!(Tool::of_letter(t.letter().to_ascii_lowercase()), Some(t));
         }
@@ -1826,7 +2229,7 @@ mod tests {
     fn a_fill_lies_over_the_picture_and_under_the_drawings() {
         let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
         d.tool = Tool::Line;
-        let line = d.new_item(Kind::Line { a: (10.0, 10.0), b: (60.0, 10.0) });
+        let line = d.new_item(Kind::line((10.0, 10.0), (60.0, 10.0)));
         let line = d.add(line);
         d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
         let order = paint_order(&d.items);
@@ -1903,10 +2306,10 @@ mod tests {
         let box_ = FRect { l: 20.0, t: 20.0, r: 80.0, b: 80.0 };
         let hook = vec![(20.0, 20.0), (80.0, 20.0), (80.0, 80.0)];
         let cases = [
-            (Kind::Rect(box_), (50.0, 50.0), (80.0, 50.0)),
-            (Kind::Ellipse(box_), (22.0, 22.0), (50.0, 20.0)),
-            (Kind::Line { a: (20.0, 20.0), b: (80.0, 80.0) }, (70.0, 30.0), (50.0, 50.0)),
-            (Kind::Arrow { a: (20.0, 50.0), b: (80.0, 50.0) }, (50.0, 65.0), (64.0, 59.0)),
+            (Kind::rect(box_), (50.0, 50.0), (80.0, 50.0)),
+            (Kind::ellipse(box_), (22.0, 22.0), (50.0, 20.0)),
+            (Kind::line((20.0, 20.0), (80.0, 80.0)), (70.0, 30.0), (50.0, 50.0)),
+            (Kind::arrow((20.0, 50.0), (80.0, 50.0)), (50.0, 65.0), (64.0, 59.0)),
             // (drawn rounded: it stays away from its corner)
             (Kind::Pencil(hook.clone()), (82.0, 14.0), (72.0, 28.0)),
             (Kind::Marker(hook), (30.0, 60.0), (30.0, 30.0)),
@@ -1964,7 +2367,7 @@ mod tests {
         let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
         d.tool = Tool::Line;
         let mut ids = Vec::new();
-        for kind in [Kind::Line { a: (10.0, 10.0), b: (10.0, 50.0) }, Kind::Line { a: (5.0, 30.0), b: (90.0, 30.0) }, Kind::Line { a: (5.0, 80.0), b: (90.0, 80.0) }, Kind::Erase(vec![(80.0, 30.0)])] {
+        for kind in [Kind::line((10.0, 10.0), (10.0, 50.0)), Kind::line((5.0, 30.0), (90.0, 30.0)), Kind::line((5.0, 80.0), (90.0, 80.0)), Kind::Erase(vec![(80.0, 30.0)])] {
             let it = d.new_item(kind);
             ids.push(d.add(it));
         }
@@ -2020,7 +2423,7 @@ mod tests {
     fn a_line_is_hit_near_it_and_not_beyond_its_ends() {
         let mut d = doc();
         d.tool = Tool::Line;
-        let it = d.new_item(Kind::Line { a: (150., 150.), b: (350., 150.) });
+        let it = d.new_item(Kind::line((150., 150.), (350., 150.)));
         let id = d.add(it);
         assert_eq!(d.top_hit((250., 153.)), Some(id));
         assert_eq!(d.top_hit((250., 170.)), None);
@@ -2321,15 +2724,15 @@ mod tests {
 
     #[test]
     fn ends_of_an_arrow_and_edges_of_a_box_are_grips() {
-        let a = Item { id: 1, kind: Kind::Arrow { a: (0., 0.), b: (10., 0.) }, color: Color(0, 0, 0), width: 3. };
-        assert_eq!(a.grips().len(), 2);
+        let a = Item { id: 1, kind: Kind::arrow((0., 0.), (10., 0.)), color: Color(0, 0, 0), width: 3. };
+        assert_eq!(a.grips(1.0).len(), 2);
         let moved = a.with_grip(Grip::End, (10., 4.), true);
-        let Kind::Arrow { b, .. } = moved.kind else { panic!() };
+        let Kind::Arrow(Shape { b, .. }) = moved.kind else { panic!() };
         assert!((b.1).abs() < 1e-3, "Shift: a step of 45 degrees, here the horizontal");
-        let r = Item { id: 2, kind: Kind::Rect(FRect { l: 0., t: 0., r: 10., b: 10. }), color: Color(0, 0, 0), width: 3. };
-        assert_eq!(r.grips().len(), 8);
+        let r = Item { id: 2, kind: Kind::rect(FRect { l: 0., t: 0., r: 10., b: 10. }), color: Color(0, 0, 0), width: 3. };
+        assert_eq!(r.grips(1.0).len(), 8);
         let t = Item { id: 3, kind: Kind::number((0., 0.), 1, None), color: Color(0, 0, 0), width: 3. };
-        assert!(t.grips().is_empty());
+        assert!(t.grips(1.0).is_empty());
     }
 
     #[test]
@@ -2346,7 +2749,7 @@ mod tests {
         let m = it.moved((10., -20.));
         assert_eq!(m.kind, Kind::number((110., 80.), 1, Some((210., 80.))));
         // grips: Start at disc, End at tip
-        assert_eq!(it.grips(), vec![(Grip::Start, (100., 100.)), (Grip::End, (200., 100.))]);
+        assert_eq!(it.grips(1.0), vec![(Grip::Start, (100., 100.)), (Grip::End, (200., 100.))]);
         // dragging Start moves `at`, dragging End moves `tip` (with Shift constraining to 45 deg)
         let s = it.with_grip(Grip::Start, (100., 150.), false);
         assert_eq!(s.kind, Kind::number((100., 150.), 1, Some((200., 100.))));
@@ -2502,4 +2905,408 @@ mod tests {
         assert_eq!(rows_of(&d, id), vec!["new"], "the sign is gone from the finished text");
     }
 
+    #[test]
+    fn a_line_option_is_one_step_for_the_selected_line_and_stays_for_its_tool() {
+        use crate::annot::line::{Choice, Dash, End, Look, Route};
+        let mut d = doc();
+        d.tool = Tool::Rect;
+        assert_eq!(d.line_look(), None);
+        d.choose_line(Choice::Dash(Dash::Dashed));
+        d.tool = Tool::Arrow;
+        assert_eq!(d.line_look(), Some(Look::of(Tool::Arrow)), "another tool's buttons choose nothing");
+        let it = d.new_item(Kind::arrow((10., 10.), (90., 10.)));
+        let id = d.add(it);
+        d.selected = Some(id);
+        d.tool = Tool::Select;
+        let steps = d.undo_depth();
+        d.choose_line(Choice::Dash(Dash::Dashed));
+        d.choose_line(Choice::Dash(Dash::Dashed));
+        assert_eq!(d.undo_depth(), steps + 1, "the same choice again is no step");
+        assert!(d.line_look().unwrap().has(Choice::Dash(Dash::Dashed)));
+        d.undo();
+        assert!(d.line_look().unwrap().has(Choice::Dash(Dash::Solid)));
+        // the next arrow is dashed, a line is not touched
+        d.selected = None;
+        let next = d.new_item(Kind::arrow((0., 0.), (50., 0.)));
+        assert!(matches!(next.kind, Kind::Arrow(s) if s.look.dash == Dash::Dashed && s.look.end == End::Arrow));
+        d.tool = Tool::Line;
+        assert_eq!(d.line_look(), Some(Look::default()));
+        d.choose_line(Choice::Route(Route::Curved));
+        assert_eq!(d.undo_depth(), steps, "a choice for later is no step");
+        assert!(matches!(d.new_item(Kind::line((0., 0.), (50., 0.))).kind, Kind::Line(s) if s.look.route == Route::Curved));
+    }
+
+    #[test]
+    fn the_line_just_drawn_takes_a_style_a_colour_and_a_size_each_as_one_step() {
+        use crate::annot::line::{Choice, Dash, Pieces, drawn};
+        let mut d = doc();
+        d.tool = Tool::Arrow;
+        let it = d.new_item(Kind::arrow((10., 10.), (90., 10.)));
+        let id = d.add(it);
+        d.selected = Some(id);
+        let (steps, red, blue) = (d.undo_depth(), d.items[0].color, Color(0, 0, 255));
+        d.choose_line(Choice::Dash(Dash::Dotted));
+        d.set_color(blue);
+        assert_eq!((d.items.len(), d.undo_depth()), (1, steps + 2));
+        // thicker: larger dots, further apart, and a larger head
+        let look = |d: &Doc| {
+            let it = d.item(id).unwrap();
+            let Kind::Arrow(s) = &it.kind else { panic!() };
+            let Pieces::Dots(dots) = drawn(s, it.width).pieces else { panic!() };
+            (it.width, dots[1].0 - dots[0].0, it.bounds().height())
+        };
+        let before = look(&d);
+        d.set_size(2);
+        let after = look(&d);
+        assert!(after.0 > before.0 && after.1 > before.1 && after.2 > before.2, "{before:?} {after:?}");
+        assert_eq!(d.undo_depth(), steps + 3);
+        d.undo();
+        d.undo();
+        assert!(d.items[0].color == red && d.line_look().unwrap().has(Choice::Dash(Dash::Dotted)));
+        d.undo();
+        assert!(d.line_look().unwrap().has(Choice::Dash(Dash::Solid)));
+    }
+
+    #[test]
+    fn changing_the_route_and_back_keeps_the_bends_and_moving_takes_them_along() {
+        use crate::annot::line::{Choice, Route};
+        let mut d = doc();
+        let mut it = d.new_item(Kind::line((10., 10.), (90., 10.)));
+        if let Kind::Line(s) = &mut it.kind {
+            s.bends = vec![(30., 40.), (60., 5.)];
+        }
+        let id = d.add(it.clone());
+        d.selected = Some(id);
+        d.choose_line(Choice::Route(Route::Elbow));
+        d.choose_line(Choice::Route(Route::Straight));
+        assert_eq!(d.item(id).unwrap().kind, it.kind);
+        d.nudge((5., -2.));
+        assert!(matches!(&d.item(id).unwrap().kind, Kind::Line(s) if s.a == (15., 8.) && s.bends == [(35., 38.), (65., 3.)]));
+    }
+
+    #[test]
+    fn a_fill_beside_a_curve_with_a_diamond_lifts_the_whole_curve() {
+        use crate::annot::line::{Choice, End, Route};
+        let mut d = doc();
+        let mut it = d.new_item(Kind::line((10., 100.), (190., 100.)));
+        if let Kind::Line(s) = &mut it.kind {
+            s.look = s.look.with(Choice::Route(Route::Curved)).with(Choice::End(End::HollowDiamond));
+            s.bends = vec![(100., 20.)];
+        }
+        // an eraser stroke where a straight line would run does not touch the bow, one at its top does
+        let erase = |id: u32, p: PtF| Item { id, kind: Kind::Erase(vec![p]), color: Color(0, 0, 0), width: 10. };
+        it.id = 1;
+        let items = [it.clone(), erase(2, (100., 100.))];
+        assert_eq!(split_for_fill(&items, &[]).1.len(), 1, "it goes on top of the fill, whole");
+        for p in [(100., 20.), (182., 100.)] {
+            let items = [it.clone(), erase(2, p)];
+            assert!(split_for_fill(&items, &[]).1.is_empty(), "{p:?}");
+        }
+    }
+
+    fn boxed_doc() -> Doc {
+        let mut d = Doc::new(Rect::new(0, 0, 600, 400), Rect::new(0, 0, 1920, 1080), 1.0, Color(255, 0, 0));
+        d.tool = Tool::Rect;
+        d
+    }
+
+    fn boxed_item(d: &mut Doc, with: impl FnOnce(&mut Boxed)) -> Item {
+        let mut it = d.new_item(Kind::rect(FRect { l: 100.0, t: 100.0, r: 300.0, b: 200.0 }));
+        if let Kind::Boxed(b) = &mut it.kind {
+            with(b);
+        }
+        it
+    }
+
+    #[test]
+    fn a_rectangle_is_picked_on_its_border_and_a_filled_one_inside_too() {
+        let mut d = boxed_doc();
+        let round = boxed_item(&mut d, |b| b.look.radius = 40.0);
+        let corner = (100.0 + 40.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2), 100.0 + 40.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2));
+        assert!(round.hit(corner, 2.0), "the curve");
+        assert!(!round.hit((100.0, 100.0), 2.0), "not where the sharp corner was");
+        assert!(!round.hit((200.0, 150.0), 2.0), "nor inside");
+        for pattern in Pattern::ALL {
+            let filled = boxed_item(&mut d, |b| b.look.pattern = Some(pattern));
+            assert!(filled.hit((200.0, 150.0), 2.0) && !filled.hit((200.0, 250.0), 2.0), "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn a_fill_comes_beside_a_rounded_corner_but_not_into_a_patterned_rectangle() {
+        let mut d = boxed_doc();
+        let round = boxed_item(&mut d, |b| b.look.radius = 40.0);
+        let small = [Part::Area(FRect { l: 99.0, t: 99.0, r: 101.0, b: 101.0 })];
+        let inside = [Part::Area(FRect { l: 190.0, t: 140.0, r: 210.0, b: 160.0 })];
+        assert!(!touch(&parts_of(&round), &small), "the cut corner is free");
+        assert!(touch(&parts_of(&boxed_item(&mut d, |_| {})), &small), "the sharp one is not");
+        assert!(!touch(&parts_of(&round), &inside));
+        let filled = boxed_item(&mut d, |b| b.look.pattern = Some(Pattern::Dots));
+        assert!(touch(&parts_of(&filled), &inside), "a pattern is kept whole");
+    }
+
+    #[test]
+    fn a_rectangle_choice_is_one_step_the_same_again_none_and_a_colour_turns_hachure_on() {
+        let mut d = boxed_doc();
+        let (line, ellipse) = (d.new_item(Kind::line((0.0, 0.0), (50.0, 0.0))), d.new_item(Kind::ellipse(FRect { l: 0.0, t: 0.0, r: 50.0, b: 50.0 })));
+        let it = boxed_item(&mut d, |_| {});
+        let (line, ellipse) = ((line.id, d.add(line.clone()), line), (ellipse.id, d.add(ellipse.clone()), ellipse));
+        let id = d.add(it);
+        d.selected = Some(id);
+        let look = |d: &Doc| if let Kind::Boxed(b) = &d.item(id).unwrap().kind { b.look } else { panic!() };
+        let steps = d.undo_depth();
+        d.choose_box(BoxChoice::Paint(Some(Color(255, 197, 61))));
+        assert_eq!((look(&d).pattern, look(&d).paint, d.undo_depth()), (Some(Pattern::Hachure), Some(Color(255, 197, 61)), steps + 1));
+        d.choose_box(BoxChoice::Pattern(Some(Pattern::Hachure)));
+        assert_eq!(d.undo_depth(), steps + 1, "what is chosen already");
+        d.choose_box(BoxChoice::Dash(line::Dash::Dashed));
+        d.choose_box(BoxChoice::Corners(2));
+        assert_eq!((look(&d).dash, look(&d).radius, d.undo_depth()), (line::Dash::Dashed, 24.0, steps + 3));
+        assert_eq!((d.item(line.0), d.item(ellipse.0)), (Some(&line.2), Some(&ellipse.2)), "others are untouched");
+        // the next rectangle has them too
+        let next = boxed_item(&mut d, |_| {});
+        assert!(matches!(&next.kind, Kind::Boxed(b) if b.look == look(&d)));
+        assert!(d.undo() && d.undo() && d.undo());
+        assert_eq!(look(&d), BoxLook::default());
+        // a selected line offers nothing to the select tool
+        d.tool = Tool::Select;
+        d.selected = Some(line.0);
+        assert_eq!(d.box_look(), None);
+        d.choose_box(BoxChoice::Pattern(None));
+        // and without a selection the tool's next one is chosen for
+        (d.tool, d.selected) = (Tool::Rect, None);
+        d.choose_box(BoxChoice::Pattern(Some(Pattern::Dots)));
+        assert_eq!(d.box_look().map(|l| l.pattern), Some(Some(Pattern::Dots)));
+    }
+
+    /// The ids in the order they are painted in.
+    fn painted(d: &Doc) -> Vec<u32> {
+        paint_order(&d.items).iter().map(|i| i.id).collect()
+    }
+
+    /// A document with, in this order, what `kinds` says, each across the place of the rectangle `boxed_item` makes.
+    fn stacked(kinds: &[Option<Kind>]) -> (Doc, Vec<u32>) {
+        let mut d = boxed_doc();
+        let ids = kinds
+            .iter()
+            .map(|k| {
+                let it = match k {
+                    Some(k) => d.new_item(k.clone()),
+                    None => boxed_item(&mut d, |b| b.look.pattern = Some(Pattern::Solid)),
+                };
+                d.add(it)
+            })
+            .collect();
+        (d, ids)
+    }
+
+    #[test]
+    fn a_rectangle_moves_past_the_next_drawing_it_touches_each_as_one_step() {
+        let across = |y: f32| Some(Kind::arrow((50.0, y), (350.0, y)));
+        let away = Some(Kind::line((400.0, 300.0), (500.0, 300.0)));
+        let (mut d, ids) = stacked(&[across(120.0), across(160.0), away.clone(), None]);
+        let [a, b, far, r] = ids[..] else { panic!() };
+        d.selected = Some(r);
+        let steps = d.undo_depth();
+        d.reorder(Layer::Backward);
+        assert_eq!((painted(&d), d.undo_depth()), (vec![a, r, b, far], steps + 1), "past the one it touches, not only the one far away");
+        d.reorder(Layer::Backward);
+        assert_eq!(painted(&d), [r, a, b, far]);
+        d.reorder(Layer::Backward);
+        assert_eq!(d.undo_depth(), steps + 2, "nowhere further: no step");
+        d.reorder(Layer::Front);
+        assert_eq!(painted(&d), [a, b, r, far]);
+        d.reorder(Layer::Back);
+        assert_eq!(painted(&d), [r, a, b, far]);
+        d.reorder(Layer::Forward);
+        assert_eq!(painted(&d), [a, r, b, far]);
+        assert!(d.undo());
+        assert_eq!(painted(&d), [r, a, b, far]);
+    }
+
+    #[test]
+    fn a_rectangle_never_crosses_what_changed_the_picture_where_it_lies() {
+        let across = Some(Kind::arrow((50.0, 150.0), (350.0, 150.0)));
+        let over = FRect { l: 150.0, t: 80.0, r: 200.0, b: 220.0 };
+        let piece = || Kind::Piece { at: (150.0, 120.0), bitmap: Bitmap::new(20, 20, vec![0; 1600]) };
+        for cover in [piece(), Kind::Fill(over), Kind::Erase(vec![(100.0, 90.0), (100.0, 220.0)]), Kind::Lens { at: (300.0, 150.0) }] {
+            // later than the rectangle: it cannot come to the front of it
+            let (mut d, ids) = stacked(&[None, Some(cover.clone()), across.clone()]);
+            d.selected = Some(ids[0]);
+            d.reorder(Layer::Front);
+            assert_eq!(painted(&d), ids, "{cover:?}");
+            // earlier than it: it cannot go to the back of it
+            let (mut d, ids) = stacked(&[across.clone(), Some(cover.clone()), None]);
+            d.selected = Some(ids[2]);
+            d.reorder(Layer::Back);
+            assert_eq!(painted(&d), ids, "{cover:?}");
+        }
+        // a background fill: the rectangle stays above it
+        let (mut d, ids) = stacked(std::slice::from_ref(&across));
+        d.recolour((0.0, 0.0), Bitmap::new(600, 400, vec![0; 600 * 400 * 4]));
+        let mut it = boxed_item(&mut d, |_| {});
+        it.color = Color(0, 0, 255);
+        let r = d.add(it);
+        d.selected = Some(r);
+        // (the fill lifted the arrow over itself: the rectangle goes behind the arrow and no further)
+        let fill = painted(&d)[0];
+        d.reorder(Layer::Back);
+        assert_eq!(painted(&d), [fill, r, ids[0]]);
+        d.reorder(Layer::Back);
+        assert_eq!(painted(&d), [fill, r, ids[0]]);
+    }
+
+    #[test]
+    fn a_censor_stays_under_a_moved_rectangle() {
+        let censor = Some(Kind::Censor { r: FRect { l: 150.0, t: 120.0, r: 200.0, b: 180.0 }, mode: CensorMode::Solid });
+        let (mut d, ids) = stacked(&[Some(Kind::arrow((50.0, 150.0), (350.0, 150.0))), censor, None]);
+        d.selected = Some(ids[2]);
+        d.reorder(Layer::Back);
+        let order = painted(&d);
+        let place = |id| order.iter().position(|i| *i == id).unwrap();
+        assert!(place(ids[1]) < place(ids[2]) && place(ids[2]) < place(ids[0]), "{order:?}");
+    }
+
+    #[test]
+    fn text_reaching_out_of_its_rectangle_is_part_of_what_it_paints() {
+        let mut b = Boxed::new(FRect { l: 200.0, t: 200.0, r: 300.0, b: 240.0 });
+        (b.em, b.text) = (22.0, "words that reach far out of so small a box".to_string());
+        let mut it = Item { id: 1, kind: Kind::Boxed(b), color: Color(255, 0, 0), width: 4.0 };
+        it.relayout(false);
+        assert!(parts_of(&it).iter().any(|p| matches!(p, Part::Area(a) if a.b > 280.0)));
+    }
+
+    fn shape_item(d: &mut Doc, id: &str, r: FRect, with: impl FnOnce(&mut Boxed)) -> Item {
+        d.tool = Tool::Shape;
+        d.shape = crate::annot::shapes::entry_named(id).unwrap();
+        let mut it = d.new_item(Kind::shape(r, d.shape, d.unit));
+        if let Kind::Boxed(b) = &mut it.kind {
+            with(b);
+        }
+        it.relayout(false);
+        it
+    }
+
+    fn boxed_of(it: &Item) -> &Boxed {
+        match &it.kind {
+            Kind::Boxed(b) => b,
+            k => panic!("{k:?}"),
+        }
+    }
+
+    #[test]
+    fn the_ellipse_tool_keeps_its_own_choices() {
+        use crate::annot::line::Dash;
+        let mut d = boxed_doc();
+        d.tool = Tool::Ellipse;
+        assert!(!d.corners_offered());
+        d.choose_box(BoxChoice::Dash(Dash::Dashed));
+        let ellipse = d.new_item(Kind::ellipse(FRect { l: 0.0, t: 0.0, r: 50.0, b: 50.0 }));
+        d.tool = Tool::Rect;
+        let rect = d.new_item(Kind::rect(FRect { l: 0.0, t: 0.0, r: 50.0, b: 50.0 }));
+        assert_eq!((boxed_of(&ellipse).look.dash, boxed_of(&rect).look.dash), (Dash::Dashed, Dash::Solid));
+        d.tool = Tool::Shape;
+        assert_eq!(d.box_look().map(|l| l.dash), Some(Dash::Solid));
+    }
+
+    #[test]
+    fn a_shapes_corners_are_its_own_and_only_rectangles_have_them() {
+        let mut d = boxed_doc();
+        let r = FRect { l: 100.0, t: 100.0, r: 300.0, b: 200.0 };
+        let round = shape_item(&mut d, "roundrect", r, |_| {});
+        assert_eq!(boxed_of(&round).radius(), CORNERS[2]);
+        assert_eq!(boxed_of(&shape_item(&mut d, "process", r, |_| {})).radius(), 0.0);
+        let id = d.add(round.clone());
+        d.selected = Some(id);
+        assert!(d.corners_offered());
+        d.choose_box(BoxChoice::Corners(0));
+        assert_eq!(boxed_of(d.item(id).unwrap()).radius(), 0.0);
+        assert_eq!(boxed_of(&shape_item(&mut d, "roundrect", r, |_| {})).radius(), CORNERS[2], "the next one is large again");
+        let hexagon = shape_item(&mut d, "hexagon", r, |_| {});
+        assert!(boxed_of(&hexagon).radius() == 0.0 && hexagon.grips(1.0).iter().all(|(g, _)| *g != Grip::Round));
+        let id = d.add(hexagon);
+        d.selected = Some(id);
+        assert!(!d.corners_offered());
+        // without a selection the Shapes tool offers none either
+        d.selected = None;
+        assert!(!d.corners_offered());
+    }
+
+    #[test]
+    fn a_shape_is_picked_on_its_outline_its_inner_lines_and_where_it_is_filled() {
+        let mut d = boxed_doc();
+        let r = FRect { l: 100.0, t: 100.0, r: 300.0, b: 200.0 };
+        let arrow = shape_item(&mut d, "rightarrow", r, |_| {});
+        // on the shaft's upper edge, not at the box's corner above it, not inside
+        assert!(arrow.hit((150.0, 125.0), 2.0) && !arrow.hit((150.0, 100.0), 2.0) && !arrow.hit((150.0, 150.0), 2.0));
+        let filled = shape_item(&mut d, "rightarrow", r, |b| b.look.ground = Some(Color(1, 2, 3)));
+        assert!(filled.hit((150.0, 150.0), 2.0) && !filled.hit((150.0, 110.0), 2.0), "beside the shaft");
+        let frame = shape_item(&mut d, "frame", r, |b| b.look.pattern = Some(Pattern::Solid));
+        assert!(frame.hit((106.0, 150.0), 2.0) && !frame.hit((200.0, 150.0), 2.0), "not in the hole");
+        let cube = shape_item(&mut d, "cube", r, |_| {});
+        assert!(cube.hit((200.0, 125.0), 2.0), "an inner edge");
+        // a frame's hole is its body all the same, and an arrow's notch is not
+        assert!(boxed_of(&frame).in_body((200.0, 150.0)) && !boxed_of(&arrow).in_body((150.0, 110.0)));
+    }
+
+    #[test]
+    fn a_fill_counts_a_filled_shape_whole_and_an_open_one_by_its_lines() {
+        let mut d = boxed_doc();
+        let r = FRect { l: 100.0, t: 100.0, r: 300.0, b: 200.0 };
+        let middle = vec![Part::Area(FRect { l: 195.0, t: 145.0, r: 205.0, b: 155.0 })];
+        let open = shape_item(&mut d, "diamond", r, |_| {});
+        assert!(!touch(&parts_of(&open), &middle));
+        let patterned = shape_item(&mut d, "diamond", r, |b| b.look.pattern = Some(Pattern::Dots));
+        let grounded = shape_item(&mut d, "diamond", r, |b| b.look.ground = Some(Color(1, 2, 3)));
+        assert!(touch(&parts_of(&patterned), &middle) && touch(&parts_of(&grounded), &middle));
+        assert!(grounded.kind.hides() && !patterned.kind.hides());
+        assert!(boxed_of(&grounded).filled() && boxed_of(&grounded).solid() && !boxed_of(&patterned).solid());
+        // text in the background's colour is set off by black or white, unless a solid fill of another colour lies over it
+        let red = Color(255, 0, 0);
+        let b = boxed_of(&shape_item(&mut d, "diamond", r, |b| b.look.ground = Some(red))).clone();
+        assert_eq!(b.ink(red), red.contrast());
+        let mut over = b;
+        (over.look.pattern, over.look.paint) = (Some(Pattern::Solid), Some(Color(1, 2, 3)));
+        assert_eq!(over.ink(red), red);
+    }
+
+    #[test]
+    fn text_stands_in_each_forms_own_box() {
+        let mut d = boxed_doc();
+        let r = FRect { l: 100.0, t: 100.0, r: 300.0, b: 500.0 };
+        let mut typed = |id: &str| {
+            let it = shape_item(&mut d, id, r, |b| {
+                (b.text, b.look.va) = ("Hi".into(), crate::annot::text_layout::Align::Start);
+            });
+            (boxed_of(&it).text_origin(it.width), boxed_of(&it).inner(it.width))
+        };
+        // below the can's lid, which is 50 high here
+        assert!(typed("can").0.1 >= 150.0);
+        // in the lower left of a right triangle, not in the empty half
+        let (origin, inner) = typed("righttriangle");
+        assert!(origin.1 > 300.0 && inner.r < 220.0, "{origin:?} {inner:?}");
+        // in the frame's hole
+        let (origin, inner) = typed("frame");
+        assert!(origin.1 > 125.0 && inner.l > 125.0 && inner.r < 275.0);
+    }
+
+    #[test]
+    fn a_call_out_is_picked_by_its_leader_and_not_between_body_and_tip() {
+        let mut d = boxed_doc();
+        let r = FRect { l: 200.0, t: 100.0, r: 300.0, b: 160.0 };
+        // a leader with a corner: away from the straight line between box and tip
+        let it = shape_item(&mut d, "callout2", r, |b| *b = b.with_tip((60.0, 300.0)));
+        let g = boxed_of(&it).geometry();
+        let leader = &g.lines[0];
+        let on = |i: usize| ((leader[i].0 + leader[i + 1].0) / 2.0, (leader[i].1 + leader[i + 1].1) / 2.0);
+        assert!((0..leader.len() - 1).all(|i| it.hit(on(i), 2.0)));
+        let between = (180.0, 260.0);
+        assert!(!it.hit(between, 2.0));
+        let around = |p: PtF| vec![Part::Area(FRect { l: p.0 - 3.0, t: p.1 - 3.0, r: p.0 + 3.0, b: p.1 + 3.0 })];
+        assert!(!touch(&parts_of(&it), &around(between)), "a fill there does not meet it");
+        assert!(touch(&parts_of(&it), &around(on(0))));
+        // a bubble's tail is covered inside too
+        let bubble = shape_item(&mut d, "bubblerect", r, |b| *b = b.with_tip((230.0, 300.0)));
+        assert!(touch(&parts_of(&bubble), &around((231.0, 280.0))) && !touch(&parts_of(&bubble), &around((300.0, 260.0))));
+    }
 }

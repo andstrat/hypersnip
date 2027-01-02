@@ -5,6 +5,8 @@
 //! | file | what | tested how |
 //! |---|---|---|
 //! | `model.rs` | items with ids and z-order, the snip's rectangle, selection, hit-testing, grips, undo and redo, the typing of text | pure |
+//! | `line.rs` | the course, the ends and the dashes of lines and arrows, and what they are bent by | pure |
+//! | `boxed.rs` | a rectangle's looks: its outline, border dashes, patterns and turning | pure |
 //! | `gesture.rs` | press / move / release by tool: draw, pick, move, resize, crop, number, type, pick a colour | pure, through the model |
 //! | `input.rs` | a key (virtual-key code, Ctrl, Shift, typed characters) to a command | pure |
 //! | `edit.rs` | the text being typed: caret, selection, deletion, its own undo and redo | pure |
@@ -30,13 +32,16 @@
 // (byte buffers walked a pixel at a time: `chunks_exact(4)` reads as what it is; the same walk in `snip/encode.rs` uses `as_chunks`)
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
+pub mod boxed;
 pub mod censor;
 pub mod edit;
 pub mod gdi_text;
 pub mod gesture;
 pub mod input;
+pub mod line;
 pub mod markup;
 pub mod model;
 pub mod raster;
 pub mod recolour;
+pub mod shapes;
 pub mod text_layout;

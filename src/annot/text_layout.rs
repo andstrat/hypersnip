@@ -20,13 +20,67 @@ const CODE_SIZE: f32 = 0.92;
 /// Where a bullet line's words begin, in em.
 const BULLET_INDENT: f32 = 1.1;
 
+/// The four fonts of a rectangle's text, all part of Windows. Everything else is written in the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum TextFont {
+    #[default]
+    Normal,
+    Hand,
+    Code,
+    Serif,
+}
+
+impl TextFont {
+    pub const ALL: [TextFont; 4] = [TextFont::Normal, TextFont::Hand, TextFont::Code, TextFont::Serif];
+
+    /// The family's name, for the screen and for the file.
+    pub fn family(self) -> &'static str {
+        match self {
+            TextFont::Normal => "Segoe UI",
+            TextFont::Hand => "Segoe Print",
+            TextFont::Code => "Consolas",
+            TextFont::Serif => "Georgia",
+        }
+    }
+}
+
+/// Where a rectangle's text stands across it, and down it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Align {
+    Start,
+    #[default]
+    Middle,
+    End,
+}
+
+impl Align {
+    pub const ALL: [Align; 3] = [Align::Start, Align::Middle, Align::End];
+
+    /// The share of the free room that comes before the text.
+    pub fn share(self) -> f32 {
+        match self {
+            Align::Start => 0.0,
+            Align::Middle => 0.5,
+            Align::End => 1.0,
+        }
+    }
+}
+
 /// The font a run is set in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Face {
     /// 400, 600 or 700.
     pub weight: u16,
     pub italic: bool,
+    /// Markdown code: in the code font, whatever `font` is.
     pub mono: bool,
+    pub font: TextFont,
+}
+
+impl Face {
+    pub fn family(self) -> &'static str {
+        if self.mono { TextFont::Code.family() } else { self.font.family() }
+    }
 }
 
 pub trait Measure {
@@ -103,6 +157,7 @@ pub struct Setting {
     pub width: Option<f32>,
     /// A markdown text is set in the regular weight, so that bold shows.
     pub markdown: bool,
+    pub font: TextFont,
 }
 
 /// A part of a word, or of the spaces between words, in one style.
@@ -152,11 +207,13 @@ impl<M: Measure> Builder<'_, M> {
             _ => None,
         };
         let size = (self.set.em * header.unwrap_or(1.0)).round().max(1.0);
-        let weight = if header.is_some() || style.bold { 700 } else if self.set.markdown { 400 } else { 600 };
+        // (only the screen's own font has a semi-bold that both sides draw alike)
+        let weight = if header.is_some() || style.bold { 700 } else if self.set.markdown || self.set.font != TextFont::Normal { 400 } else { 600 };
+        let font = self.set.font;
         if style.code {
-            (Face { weight: if style.bold { 700 } else { 400 }, italic: style.italic, mono: true }, (size * CODE_SIZE).round().max(1.0))
+            (Face { weight: if style.bold { 700 } else { 400 }, italic: style.italic, mono: true, font }, (size * CODE_SIZE).round().max(1.0))
         } else {
-            (Face { weight, italic: style.italic, mono: false }, size)
+            (Face { weight, italic: style.italic, mono: false, font }, size)
         }
     }
 
@@ -283,7 +340,7 @@ impl<M: Measure> Builder<'_, M> {
 }
 
 pub fn layout(source: &str, lines: &[SourceLine], set: Setting, m: &mut impl Measure) -> Layout {
-    let face = Face { weight: 400, italic: false, mono: false };
+    let face = Face { weight: 400, italic: false, mono: false, font: set.font };
     let mut b = Builder { source, set, m, rows: Vec::new(), runs: Vec::new(), x: 0.0, indent: 0.0, start: 0, words: false, line_size: set.em, line_face: face, top: 0.0, width: 0.0 };
     for line in lines {
         b.line(line);
@@ -292,6 +349,19 @@ pub fn layout(source: &str, lines: &[SourceLine], set: Setting, m: &mut impl Mea
 }
 
 impl Layout {
+    /// Stands every row in a box `width` wide: the caret, the selection and clicks follow, as they read the rows. The block as a
+    /// whole is moved down the box by whoever draws it.
+    pub fn align(&mut self, to: Align, width: f32) {
+        for row in &mut self.rows {
+            // (spaces at a wrapped end hang outside, as in the width)
+            let right = row.runs.iter().filter(|r| !row.soft || !r.text.trim().is_empty()).map(|r| r.x + r.width()).fold(row.indent, f32::max);
+            let by = ((width - right) * to.share()).max(0.0).floor();
+            row.indent += by;
+            row.runs.iter_mut().for_each(|r| r.x += by);
+        }
+        self.width = width;
+    }
+
     /// The row a source position is shown on: the last that begins at or before it.
     pub fn row_of(&self, pos: usize) -> usize {
         self.rows.iter().rposition(|r| r.start <= pos).unwrap_or(0)
@@ -388,7 +458,7 @@ pub(crate) mod tests {
     }
 
     fn lay(s: &str, width: Option<f32>) -> Layout {
-        layout(s, &markup::plain(s), Setting { em: 20.0, width, markdown: false }, &mut Fixed)
+        layout(s, &markup::plain(s), Setting { em: 20.0, width, markdown: false, font: TextFont::Normal }, &mut Fixed)
     }
 
     fn shown(l: &Layout) -> Vec<String> {
@@ -480,7 +550,7 @@ pub(crate) mod tests {
 
     #[test]
     fn styles_headers_and_code_get_their_face_and_whole_pixel_size() {
-        let set = Setting { em: 22.0, width: None, markdown: true };
+        let set = Setting { em: 22.0, width: None, markdown: true, font: TextFont::Normal };
         let bold = Style { bold: true, ..Style::default() };
         let code = Style { code: true, ..Style::default() };
         let lines = styled("ab cd", &[(0..2, bold), (2..3, Style::default()), (3..5, code)], LineKind::Plain);
@@ -495,7 +565,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wrapped_bullet_line_goes_on_under_its_first_word() {
-        let set = Setting { em: 20.0, width: Some(90.0), markdown: true };
+        let set = Setting { em: 20.0, width: Some(90.0), markdown: true, font: TextFont::Normal };
         let lines = styled("- one two three", &[(2..15, Style::default())], LineKind::Bullet);
         let l = layout("- one two three", &lines, set, &mut Fixed);
         assert_eq!(shown(&l), ["\u{2022}one ", "two ", "three"]);
@@ -513,7 +583,7 @@ pub(crate) mod tests {
     fn markdown_bullets_hang_and_signs_show_only_while_typing() {
         let shown = |typing: bool| {
             let src = "- **aaaa** bbbb cccc dddd";
-            layout(src, &crate::annot::markup::parse(src, typing, true), Setting { em: 20.0, width: Some(120.0), markdown: true }, &mut Fixed)
+            layout(src, &crate::annot::markup::parse(src, typing, true), Setting { em: 20.0, width: Some(120.0), markdown: true, font: TextFont::Normal }, &mut Fixed)
         };
         let done = shown(false);
         assert_eq!(done.rows[0].runs[0].text, "\u{2022}");
@@ -527,4 +597,18 @@ pub(crate) mod tests {
         assert!(typing.rows[1..].iter().all(|r| r.runs[0].x == after_sign), "{typing:?}");
     }
 
+
+    #[test]
+    fn aligned_rows_take_the_caret_and_the_clicks_with_them() {
+        // (letters of the fixed measure are half the em: "ab" is 20 wide)
+        for (to, x) in [(Align::Start, 0.0), (Align::Middle, 40.0), (Align::End, 80.0)] {
+            let mut l = lay("ab\n\nabcd", Some(100.0));
+            l.align(to, 100.0);
+            assert_eq!((l.caret(0), l.width), ((x, 0), 100.0), "{to:?}");
+            assert_eq!(l.position_at(x + 11.0, 1.0), 1, "{to:?}: a click follows");
+            // an empty row keeps a place for the caret, where its first letter will stand
+            assert_eq!(l.caret(3), (100.0 * to.share(), 1), "{to:?}");
+            assert_eq!(l.caret(8).0, 100.0 * to.share() + 40.0 * (1.0 - to.share()));
+        }
+    }
 }

@@ -282,7 +282,7 @@ mod tests {
         a.doc.area = Some(SQUARE);
         a.copy_piece(&src);
         a.doc.tool = Tool::Line;
-        let line = a.doc.new_item(Kind::Line { a: (35.0, 40.0), b: (50.0, 40.0) });
+        let line = a.doc.new_item(Kind::line((35.0, 40.0), (50.0, 40.0)));
         a.doc.add(line);
         a.doc.tool = Tool::Eraser;
         a.doc.size = 2;
@@ -615,7 +615,7 @@ mod tests {
     }
 
     fn arrow(a: &mut Annot) -> u32 {
-        put(a, Kind::Arrow { a: (10.0, 50.0), b: (50.0, 50.0) }, Color(0, 0, 255), 3.0)
+        put(a, Kind::arrow((10.0, 50.0), (50.0, 50.0)), Color(0, 0, 255), 3.0)
     }
 
     fn mark(a: &mut Annot, n: u32, x: f32) -> u32 {
@@ -679,8 +679,8 @@ mod tests {
     #[test]
     fn a_stroke_inside_a_big_frame_or_beside_a_slanting_line_does_not_hold_them() {
         let (src, mut a) = (sources(), annot());
-        let frame = put(&mut a, Kind::Rect(FRect { l: 8.0, t: 8.0, r: 92.0, b: 92.0 }), Color(0, 0, 255), 2.0);
-        let line = put(&mut a, Kind::Line { a: (12.0, 88.0), b: (88.0, 12.0) }, Color(0, 0, 255), 2.0);
+        let frame = put(&mut a, Kind::rect(FRect { l: 8.0, t: 8.0, r: 92.0, b: 92.0 }), Color(0, 0, 255), 2.0);
+        let line = put(&mut a, Kind::line((12.0, 88.0), (88.0, 12.0)), Color(0, 0, 255), 2.0);
         rub(&mut a, &[(75.0, 75.0)], 8.0);
         a.doc.color = Color(0, 255, 0);
         assert!(a.fill(&src, (2.5, 2.5), None));
@@ -694,7 +694,7 @@ mod tests {
         // the censor lies over the line only because a cover was made in between
         for cover in [Kind::Lens { at: (80.0, 85.0) }, Kind::Erase(vec![(80.0, 85.0)])] {
             let (src, mut a) = (sources(), annot());
-            let line = put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
+            let line = put(&mut a, Kind::line((15.0, 50.0), (45.0, 50.0)), Color(0, 0, 255), 3.0);
             put(&mut a, cover, Color(255, 255, 255), 8.0);
             let censor = put(&mut a, Kind::Censor { r: FRect { l: 10.0, t: 40.0, r: 60.0, b: 60.0 }, mode: CensorMode::Solid }, Color(255, 0, 255), 1.0);
             all(&export(&a, &src), (10, 40, 60, 60), [255, 0, 255, 255], "before");
@@ -712,7 +712,7 @@ mod tests {
     fn a_fill_that_runs_through_a_censor_of_the_pages_colour_shows_nothing_of_what_it_hides() {
         for cover in [Kind::Lens { at: (80.0, 85.0) }, Kind::Erase(vec![(80.0, 85.0)])] {
             let (src, mut a) = (sources(), annot());
-            put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
+            put(&mut a, Kind::line((15.0, 50.0), (45.0, 50.0)), Color(0, 0, 255), 3.0);
             put(&mut a, cover, Color(255, 255, 255), 8.0);
             put(&mut a, Kind::Censor { r: FRect { l: 10.0, t: 40.0, r: 60.0, b: 60.0 }, mode: CensorMode::Solid }, Color(200, 200, 200), 1.0);
             let hidden = a.doc.items.clone();
@@ -739,7 +739,7 @@ mod tests {
         let over = FRect { l: 10.0, t: 40.0, r: 60.0, b: 60.0 };
         for made_after in [false, true] {
             let (src, mut a) = (sources(), annot());
-            put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
+            put(&mut a, Kind::line((15.0, 50.0), (45.0, 50.0)), Color(0, 0, 255), 3.0);
             put(&mut a, Kind::Lens { at: (50.0, 50.0) }, Color(0, 0, 255), 6.0);
             rub(&mut a, &[(90.0, 10.0)], 6.0);
             let censor = (!made_after).then(|| put(&mut a, hider(over.translate((20.0, 30.0))), Color(255, 0, 255), 1.0));
@@ -835,9 +835,9 @@ mod tests {
     fn what_a_spotlight_dims_stays_dimmed_after_a_fill() {
         let (src, mut a) = (sources(), annot());
         put(&mut a, Kind::Spotlight(FRect { l: 60.0, t: 60.0, r: 90.0, b: 90.0 }), Color(0, 0, 0), 1.0);
-        put(&mut a, Kind::Line { a: (15.0, 50.0), b: (45.0, 50.0) }, Color(0, 0, 255), 3.0);
+        put(&mut a, Kind::line((15.0, 50.0), (45.0, 50.0)), Color(0, 0, 255), 3.0);
         rub(&mut a, &[(80.0, 10.0)], 6.0);
-        put(&mut a, Kind::Line { a: (15.0, 70.0), b: (45.0, 70.0) }, Color(0, 0, 255), 3.0);
+        put(&mut a, Kind::line((15.0, 70.0), (45.0, 70.0)), Color(0, 0, 255), 3.0);
         let before = export(&a, &src);
         assert_ne!(before.pixel(30, 50), before.pixel(30, 70), "one is dimmed");
         fill_page(&mut a, &src);

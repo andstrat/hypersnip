@@ -10,9 +10,15 @@ use std::sync::Arc;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::annotate::Annot;
+use super::annotate::{Annot, Options};
 use super::finish::Source;
-use crate::annot::model::{Kind, Tool, step_label_pill};
+use crate::annot::boxed::{BoxChoice, BoxLook, CORNERS, OPACITY_MIN, OPACITY_STEP, Pattern, TextSize};
+use crate::annot::line::Dash;
+use crate::annot::text_layout::{Align, TextFont};
+use crate::annot::model::{Color, Kind, Layer, STANDARD, Tool, step_label_pill};
+use crate::annot::shapes::{ENTRIES, Entry, Heading};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use crate::snip::geom::Monitor;
 use crate::rect::Rect;
 use crate::snip::geom::{self, Pt};
@@ -32,6 +38,8 @@ pub struct OverlayView {
     last: Option<Pt>,
     /// Where the pointer is over this overlay (window px), for the drawn cross; `None` while it is over another monitor.
     pointer: Option<Point<Pixels>>,
+    /// Where the line options are on this overlay (window px), while they are open here.
+    panel: Option<Bounds<Pixels>>,
     _sub: Subscription,
 }
 
@@ -39,7 +47,7 @@ impl OverlayView {
     pub fn new(ix: usize, state: Entity<State>, image: Arc<RenderImage>, cx: &mut Context<Self>) -> Self {
         // every overlay redraws when the model changes (a drag that began on another monitor shows here too)
         let sub = cx.observe(&state, |_, _, cx| cx.notify());
-        OverlayView { ix, state, image, last: None, pointer: None, _sub: sub }
+        OverlayView { ix, state, image, last: None, pointer: None, panel: None, _sub: sub }
     }
 
     /// The window is going: its picture leaves the toolkit's atlas now (a screen is tens of megabytes).
@@ -64,7 +72,15 @@ impl OverlayView {
         (m.rect.left as f32 + f32::from(pos.x) * s, m.rect.top as f32 + f32::from(pos.y) * s)
     }
 
-    fn moved(&mut self, pos: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+    fn moved(&mut self, pos: Point<Pixels>, held: bool, shift: bool, cx: &mut Context<Self>) {
+        // Over the line options Windows shows its own pointer, and a move is nothing to the picture: a repaint of the whole screen for
+        // each one made the buttons answer late. (A drag that began on the picture goes on over them.)
+        if !held && self.panel.is_some_and(|place| place.contains(&pos)) {
+            if self.pointer.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         if self.pointer != Some(pos) {
             self.pointer = Some(pos);
             cx.notify();
@@ -163,6 +179,7 @@ impl Render for OverlayView {
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         let accent_colour = accent(cx);
         let mut strip = None;
+        let mut panel = None;
         let (m, target, limit, mode, dragging, annotating, layer, handles) = {
             let st = self.state.read(cx);
             let m = st.model.monitors()[self.ix];
@@ -180,6 +197,8 @@ impl Render for OverlayView {
                     layers.extend(self.pointer.and_then(|p| cut_out_loupe(a, &m, p, (w, h), &st.sources, accent_colour)));
                     let handles = if zoomed { Vec::new() } else { annotate::sel_handles(&a.doc, m, accent_colour) };
                     strip = style_strip(a, &m, st.model.monitors(), accent_colour, cx);
+                    let monitors = st.model.monitors();
+                    panel = line_panel(a, &m, monitors, cx).or_else(|| box_panel(a, &m, monitors, cx)).or_else(|| shape_picker(a, &m, monitors, cx));
                     (m, Some(a.doc.sel), st.model.limit(), st.model.mode(), false, true, Some(layers), handles)
                 }
                 None => (m, st.model.highlight(), st.model.limit(), st.model.mode(), st.model.dragging(), false, None, Vec::new()),
@@ -254,10 +273,21 @@ impl Render for OverlayView {
             root = root.child(snip).children(handles).children(layers);
         }
         root = root.children(strip);
-        if let Some(at) = self.pointer {
+        let (panel, place) = panel.unzip();
+        if self.panel != place {
+            self.panel = place;
+            let on_screen = self.state.read(cx).annot.as_ref().filter(|_| place.is_some()).and_then(|a| match a.panel? {
+                Options::Shapes => Some(plan::picker_rect(&a.bar, &m).0),
+                options => Some(plan::panel_rect(&a.bar, &m, options.size())),
+            });
+            crate::snip::place::keep_pointer_over(super::hwnd_of(window), on_screen);
+        }
+        root = root.children(panel);
+        // (the drawn cross is for the picture, not for the buttons of the panel)
+        if let Some(at) = self.pointer.filter(|at| !place.is_some_and(|place| place.contains(at))) {
             root = root.children(cross_at(at));
         }
-        root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.moved(ev.position, ev.modifiers.shift, cx)))
+        root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.moved(ev.position, ev.pressed_button.is_some(), ev.modifiers.shift, cx)))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered && this.pointer.take().is_some() {
                     cx.notify();
@@ -289,6 +319,7 @@ fn style_strip(a: &Annot, m: &Monitor, monitors: &[Monitor], accent: Hsla, cx: &
     // (a marker's strip stands by its label)
     let b = match &it.kind {
         Kind::Number { at, label, layout, .. } => step_label_pill(*at, it.width, label, layout.width, true)?,
+        Kind::Boxed(b) => b.extent(it.width),
         _ => it.bounds(),
     };
     let (l, t) = a.to_screen((b.l, b.t));
@@ -367,6 +398,277 @@ fn style_strip(a: &Annot, m: &Monitor, monitors: &[Monitor], accent: Hsla, cx: &
         );
     }
     Some(strip)
+}
+
+/// The line options beside the annotation bar, in the overlay of the monitor the bar is on, and their place in it. A press on them
+/// stops here, so that it does not draw.
+fn line_panel(a: &Annot, m: &Monitor, monitors: &[Monitor], cx: &App) -> Option<(Stateful<Div>, Bounds<Pixels>)> {
+    use crate::annot::line::{Choice, Dash, End, Route};
+    let look = a.doc.line_look().filter(|_| a.panel == Some(Options::Line))?;
+    if monitors.get(plan::notice_monitor(&a.bar, monitors))?.rect != m.rect {
+        return None;
+    }
+    let (x, y, ..) = geom::to_local(m, plan::panel_rect(&a.bar, m, Options::Line.size()));
+    let place = Bounds::new(point(px(x), px(y)), gpui_kit::size(px(plan::LINE_PANEL_W), px(plan::LINE_PANEL_H)));
+    let (theme, _) = super::bar::look_of(cx);
+    let c = super::bar::Colors::of(&theme);
+    let row = || div().flex().items_center().h(px(34.));
+    let word = |text: &'static str, w: f32| div().w(px(w)).flex_shrink_0().truncate().text_color(c.secondary).child(text);
+    let group = |name: &'static str, choices: Vec<Choice>| {
+        let buttons = choices.into_iter().enumerate().map(|(i, choice)| {
+            let (lit, hover) = (look.has(choice), c.hover);
+            div()
+                .id((name, i))
+                .w(px(44.))
+                .h(px(34.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .map(|d| if lit { d.bg(c.accent) } else { d.hover(move |s| s.bg(hover)) })
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::text::line_choice(choice)).build(w, cx))
+                .child(annotate::choice_picture(choice, if lit { c.on_accent } else { c.text }))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.defer(move |cx| super::annot_do(BarAction::Line(choice), cx));
+                })
+        });
+        div().flex().gap(px(2.)).children(buttons)
+    };
+    let panel = div()
+        .id("line-options")
+        .absolute()
+        .left(place.origin.x)
+        .top(place.origin.y)
+        .w(place.size.width)
+        .h(place.size.height)
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(px(10.))
+        .bg(Hsla { a: 1.0, ..theme.palette.card_bg })
+        .text_size(px(12.))
+        .shadow_md()
+        .cursor_default()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            row()
+                .child(word(crate::text::line_route(), 64.))
+                .child(group("line-route", Route::ALL.map(Choice::Route).to_vec()))
+                .child(word(crate::text::line_style(), 94.).pl(px(20.)).pr(px(8.)))
+                .child(group("line-style", Dash::ALL.map(Choice::Dash).to_vec())),
+        )
+        .child(row().child(word(crate::text::line_start(), 64.)).child(group("line-start", End::ALL.map(Choice::Start).to_vec())))
+        .child(row().child(word(crate::text::line_end(), 64.)).child(group("line-end", End::ALL.map(Choice::End).to_vec())));
+    Some((panel, place))
+}
+
+/// The panel of the rectangle options, made as the line options' is.
+fn box_panel(a: &Annot, m: &Monitor, monitors: &[Monitor], cx: &App) -> Option<(Stateful<Div>, Bounds<Pixels>)> {
+    let look = a.doc.box_look().filter(|_| a.panel == Some(Options::Box))?;
+    if monitors.get(plan::notice_monitor(&a.bar, monitors))?.rect != m.rect {
+        return None;
+    }
+    let (x, y, ..) = geom::to_local(m, plan::panel_rect(&a.bar, m, Options::Box.size()));
+    let place = Bounds::new(point(px(x), px(y)), gpui_kit::size(px(plan::BOX_PANEL_W), px(plan::BOX_PANEL_H)));
+    let (theme, _) = super::bar::look_of(cx);
+    let c = super::bar::Colors::of(&theme);
+    let selected = a.doc.selected.and_then(|id| a.doc.item(id));
+    let color = selected.map_or(a.doc.color, |i| i.color);
+    let rectangle = selected.is_some();
+    let unit = a.doc.unit;
+    let row = || div().flex().items_center().h(px(34.));
+    let word = |text: &'static str, w: f32| div().w(px(w)).flex_shrink_0().truncate().text_color(c.secondary).child(text);
+    let button = |id: (&'static str, usize), lit: bool, enabled: bool, tip: &'static str, action: BarAction| {
+        let (hover, accent, on_accent) = (c.hover, c.accent, c.on_accent);
+        div()
+            .id(id)
+            .w(px(44.))
+            .h(px(34.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+            .map(|d| match (lit, enabled) {
+                (true, _) => d.bg(accent).text_color(on_accent).cursor_pointer(),
+                (false, true) => d.cursor_pointer().hover(move |s| s.bg(hover)),
+                (false, false) => d.opacity(0.35),
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                if enabled {
+                    cx.defer(move |cx| super::annot_do(action, cx));
+                }
+            })
+    };
+    // a choice shown as a small rectangle that has it (and nothing else of what is chosen)
+    let choice = |name: &'static str, i: usize, what: BoxChoice| {
+        let lit = look.has(what, unit);
+        let mut shown = BoxLook::default().with(what, 1.0);
+        // (the corner sizes are small in a small picture)
+        shown.radius *= 0.3;
+        button((name, i), lit, true, crate::text::box_choice(what), BarAction::Box(what)).child(annotate::box_choice_picture(shown, if lit { theme_ink(c.on_accent) } else { theme_ink(c.text) }))
+    };
+    let group = || div().flex().gap(px(2.));
+    let plain = |name: &'static str, i: usize, what: BoxChoice| button((name, i), look.has(what, unit), true, crate::text::box_choice(what), BarAction::Box(what));
+    let fonts = TextFont::ALL.into_iter().enumerate().map(|(i, f)| plain("box-font", i, BoxChoice::Font(f)).font_family(f.family()).text_size(px(14.)).child("Aa"));
+    let sizes = TextSize::ALL.into_iter().zip(["S", "M", "L", "XL"]).enumerate().map(|(i, (size, name))| plain("box-size", i, BoxChoice::Size(size)).child(name));
+    let across = Align::ALL.into_iter().zip([IconName::TextAlignStart, IconName::TextAlignCenter, IconName::TextAlignEnd]).enumerate();
+    let across = across.map(|(i, (to, icon))| plain("box-across", i, BoxChoice::Across(to)).child(Icon::new(icon).size(px(16.))));
+    let down = Align::ALL.into_iter().zip([IconName::AlignVerticalJustifyStart, IconName::AlignVerticalJustifyCenter, IconName::AlignVerticalJustifyEnd]).enumerate();
+    let down = down.map(|(i, (to, icon))| plain("box-down", i, BoxChoice::Down(to)).child(Icon::new(icon).size(px(16.))));
+    let fills = std::iter::once(None).chain(Pattern::ALL.map(Some)).enumerate();
+    let paints = std::iter::once(None).chain(STANDARD.map(Some)).enumerate().map(|(i, paint)| {
+        let what = BoxChoice::Paint(paint);
+        let lit = look.pattern.is_some() && look.has(what, unit);
+        let dot = div().size(px(18.)).border_1().border_color(c.separator);
+        // ("as the border" is a square in the border's colour, the others are round)
+        let dot = match paint {
+            Some(p) => dot.rounded_full().bg(annotate::hsla_of(p, 1.0)),
+            None => dot.rounded(px(4.)).bg(annotate::hsla_of(color, 1.0)),
+        };
+        button(("box-paint", i), lit, true, crate::text::box_choice(what), BarAction::Box(what)).child(dot)
+    });
+    let grounds = std::iter::once(None).chain(STANDARD.map(Some)).enumerate().map(|(i, ground)| {
+        let what = BoxChoice::Ground(ground);
+        let dot = div().size(px(18.)).rounded_full().border_1().border_color(c.separator);
+        let b = button(("box-ground", i), look.ground == ground, true, crate::text::box_choice(what), BarAction::Box(what));
+        match ground {
+            Some(g) => b.child(dot.bg(annotate::hsla_of(g, 1.0))),
+            None => b.child(Icon::new(IconName::X).size(px(14.))),
+        }
+    });
+    let opacity = |i: usize, icon: IconName, to: u8, enabled: bool| button(("box-opacity", i), false, enabled, crate::text::opacity(), BarAction::Box(BoxChoice::Opacity(to))).child(Icon::new(icon).size(px(14.)));
+    let layers = Layer::ALL.into_iter().enumerate().map(|(i, to)| {
+        let icon = match to {
+            Layer::Back => IconName::ChevronsDown,
+            Layer::Backward => IconName::ChevronDown,
+            Layer::Forward => IconName::ChevronUp,
+            Layer::Front => IconName::ChevronsUp,
+        };
+        button(("box-layer", i), false, rectangle, crate::text::layer(to), BarAction::Layer(to)).child(Icon::new(icon).size(px(16.)))
+    });
+    let panel = div()
+        .id("box-options")
+        .absolute()
+        .left(place.origin.x)
+        .top(place.origin.y)
+        .w(place.size.width)
+        .h(place.size.height)
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(px(10.))
+        .bg(Hsla { a: 1.0, ..theme.palette.card_bg })
+        .text_color(c.text)
+        .text_size(px(12.))
+        .shadow_md()
+        .cursor_default()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            row()
+                .child(word(crate::text::box_border(), 64.))
+                .child(group().children(Dash::ALL.into_iter().enumerate().map(|(i, d)| choice("box-border", i, BoxChoice::Dash(d)))))
+                // (only a rectangle's outline has corners to round)
+                .when(a.doc.corners_offered(), |d| {
+                    d.child(word(crate::text::box_corners(), 94.).pl(px(20.)).pr(px(8.)))
+                        .child(group().children((0..CORNERS.len()).map(|i| choice("box-corners", i, BoxChoice::Corners(i)))))
+                }),
+        )
+        .child(row().child(word(crate::text::box_fill(), 64.)).child(group().children(fills.map(|(i, p)| choice("box-fill", i, BoxChoice::Pattern(p))))))
+        .child(row().child(word(crate::text::box_fill_colour(), 64.)).child(group().children(paints)))
+        .child(row().child(word(crate::text::box_ground_short(), 64.)).child(group().children(grounds)))
+        .child(row().child(word(crate::text::box_font(), 64.)).child(group().children(fonts)).child(word(crate::text::box_text_size(), 94.).pl(px(20.)).pr(px(8.))).child(group().children(sizes)))
+        .child(row().child(word(crate::text::box_align(), 64.)).child(group().children(across)).child(div().w(px(20.))).child(group().children(down)))
+        .child(
+            row()
+                .child(word(crate::text::opacity(), 64.))
+                .child(
+                    group()
+                        .child(opacity(0, IconName::Minus, look.opacity.saturating_sub(OPACITY_STEP), look.opacity > OPACITY_MIN))
+                        .child(div().w(px(44.)).flex().justify_center().items_center().child(format!("{} %", look.opacity)))
+                        .child(opacity(1, IconName::Plus, look.opacity + OPACITY_STEP, look.opacity < 100)),
+                )
+                .child(word(crate::text::box_layer(), 94.).pl(px(20.)).pr(px(8.)))
+                .child(group().children(layers)),
+        );
+    Some((panel, place))
+}
+
+/// The picker of shapes, placed as the options are: every entry as a small drawing under its heading, the one chosen last marked.
+fn shape_picker(a: &Annot, m: &Monitor, monitors: &[Monitor], cx: &App) -> Option<(Stateful<Div>, Bounds<Pixels>)> {
+    a.panel.filter(|p| *p == Options::Shapes)?;
+    if monitors.get(plan::notice_monitor(&a.bar, monitors))?.rect != m.rect {
+        return None;
+    }
+    let (rect, b) = plan::picker_rect(&a.bar, m);
+    let (x, y, ..) = geom::to_local(m, rect);
+    let (w, h) = plan::picker_size(b);
+    let place = Bounds::new(point(px(x), px(y)), gpui_kit::size(px(w), px(h)));
+    let (theme, _) = super::bar::look_of(cx);
+    let c = super::bar::Colors::of(&theme);
+    let armed = a.doc.shape;
+    let button = |ix: usize, entry: &'static Entry| {
+        let (hover, accent, on_accent) = (c.hover, c.accent, c.on_accent);
+        let lit = std::ptr::eq(entry, armed);
+        let tip = crate::text::shape_name(entry.id);
+        div()
+            .id(("shape", ix))
+            .size(px(b))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+            .map(|d| if lit { d.bg(accent) } else { d.hover(move |s| s.bg(hover)) })
+            .child(annotate::shape_icon(entry, (b - 8.0) as u32, if lit { on_accent } else { c.text }))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                cx.defer(move |cx| super::annot_do(BarAction::Shape(entry), cx));
+            })
+    };
+    let groups = Heading::ALL.map(|heading| {
+        let entries: Vec<(usize, &'static Entry)> = ENTRIES.iter().enumerate().filter(|(_, e)| e.heading == heading).collect();
+        let rows = entries.chunks(plan::PICKER_ACROSS).map(|row| div().flex().children(row.iter().map(|&(ix, e)| button(ix, e))));
+        div()
+            .flex()
+            .child(div().w(px(plan::PICKER_HEADING)).h(px(b)).flex_shrink_0().flex().items_center().truncate().text_color(c.secondary).child(crate::text::heading(heading)))
+            .child(div().flex().flex_col().children(rows))
+    });
+    let card = div()
+        .id("shape-picker")
+        .absolute()
+        .left(place.origin.x)
+        .top(place.origin.y)
+        .w(place.size.width)
+        .h(place.size.height)
+        .flex()
+        .flex_col()
+        .gap(px(plan::PICKER_GROUP_GAP))
+        .p(px(plan::PICKER_PAD))
+        .rounded(px(10.))
+        .bg(Hsla { a: 1.0, ..theme.palette.card_bg })
+        .text_color(c.text)
+        .text_size(px(12.))
+        .shadow_md()
+        .cursor_default()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(groups);
+    Some((card, place))
+}
+
+/// A colour of the look as the model's, for a picture painted as a drawing is.
+fn theme_ink(c: Hsla) -> Color {
+    let r: Rgba = c.into();
+    Color((r.r * 255.0).round() as u8, (r.g * 255.0).round() as u8, (r.b * 255.0).round() as u8)
 }
 
 /// The lines one notch of the wheel scrolls (Settings › Mouse); 3, Windows' own default, when it cannot be said or is "a page".

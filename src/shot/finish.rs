@@ -296,7 +296,7 @@ mod tests {
         let region = Rect::new(-90, 10, -30, 60);
         let mut d = Doc::new(region, Rect::new(-100, 0, 0, 80), 1.0, Color(255, 0, 0));
         d.tool = Tool::Rect;
-        let mut it = d.new_item(Kind::Rect(FRect { l: -80.0, t: 20.0, r: -40.0, b: 50.0 }));
+        let mut it = d.new_item(Kind::rect(FRect { l: -80.0, t: 20.0, r: -40.0, b: 50.0 }));
         it.width = 4.0;
         let mut clip = Fake::default();
         let made = process_items(&[part], region, &[it], false, None, &mut clip, &NOW, &out());

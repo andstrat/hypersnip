@@ -21,15 +21,13 @@ use windows::Win32::Graphics::Gdi::{
     ETO_OPTIONS, ExtTextOutW, GdiFlush, GetTextExtentExPointW, GetTextMetricsW, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextAlign, SetTextColor, TA_BASELINE, TEXTMETRICW,
     TRANSPARENT,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 use super::markup;
-use super::text_layout::{Face, Layout, Measure, Run, Setting, layout};
+use super::text_layout::{Face, Layout, Measure, Run, Setting, TextFont, layout};
 
 /// The family both the overlay and the file write annotations in.
 pub const FAMILY: &str = "Segoe UI";
-/// The family of inline code.
-pub const MONO: &str = "Consolas";
 /// Measured this many times larger (less for a text so large that the font would pass 8192 px).
 const MEASURE: i32 = 64;
 /// Drawn this many times larger.
@@ -45,6 +43,8 @@ pub struct Mask {
     pub a: Vec<u8>,
     /// The mask begins this many pixels left of the text's box (an italic letter may lean out of it).
     pub left: i32,
+    /// And this many pixels above its top: some fonts reach well past their line.
+    pub up: i32,
 }
 
 /// A device context with the fonts asked for so far.
@@ -79,13 +79,12 @@ impl Gdi {
     /// The font is selected into the context.
     fn select(&mut self, face: Face, height: i32, strike: bool) {
         let font = *self.fonts.entry((face, height, strike)).or_insert_with(|| {
-            let (name, weight) = match (face.mono, face.weight) {
-                (true, w) => (w!("Consolas"), w),
-                (false, 600) => (w!("Segoe UI Semibold"), 600),
-                (false, w) => (w!("Segoe UI"), w),
-            };
+            // (semi-bold is only asked for in the screen's own font)
+            let name = if !face.mono && face.weight == 600 { "Segoe UI Semibold" } else { face.family() };
+            let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let weight = face.weight;
             // (pitch and family 0: any; the face name decides)
-            unsafe { CreateFontW(-height, 0, 0, 0, i32::from(weight), u32::from(face.italic), 0, u32::from(strike), DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, name) }
+            unsafe { CreateFontW(-height, 0, 0, 0, i32::from(weight), u32::from(face.italic), 0, u32::from(strike), DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, PCWSTR(name.as_ptr())) }
         });
         unsafe {
             SelectObject(self.dc, HGDIOBJ(font.0));
@@ -130,7 +129,7 @@ impl Measure for Gdi {
 /// A text as typed, in one style and never wrapped: a marker's digits, and what the tests need.
 pub fn plain(text: &str, em: f32) -> Layout {
     let Some(mut gdi) = Gdi::new() else { return Layout::default() };
-    layout(text, &markup::plain(text), Setting { em: em.round().max(1.0), width: None, markdown: false }, &mut gdi)
+    layout(text, &markup::plain(text), Setting { em: em.round().max(1.0), width: None, markdown: false, font: TextFont::Normal }, &mut gdi)
 }
 
 /// A bitmap of one row at [`SUPER`] times the size, white on black, so any channel is the coverage.
@@ -171,7 +170,7 @@ fn advances(run: &Run) -> Vec<i32> {
     out
 }
 
-/// The coverage mask of a laid out text, its top at the box's top. `None` when there is nothing to see or GDI failed (the caller
+/// The coverage mask of a laid out text, its top `up` pixels above the box's. `None` when there is nothing to see or GDI failed (the caller
 /// then leaves the text out).
 pub fn render(text: &Layout) -> Option<Mask> {
     if text.rows.iter().all(|r| r.runs.iter().all(|r| r.text.trim().is_empty() && !r.style.strike)) {
@@ -181,13 +180,15 @@ pub fn render(text: &Layout) -> Option<Mask> {
     let largest = text.rows.iter().flat_map(|r| &r.runs).map(|r| r.size).fold(0.0, f32::max);
     let pad = (largest * 0.25).ceil() as i32 + 2;
     let widest = text.rows.iter().flat_map(|r| &r.runs).map(|r| r.x + r.width()).fold(text.width, f32::max);
-    let (w, h) = (widest.ceil() as i32 + 2 * pad, text.height.ceil() as i32 + 2);
+    // (Segoe Print hangs a quarter of its size and more below its line)
+    let up = (largest * 0.5).ceil() as i32;
+    let (w, h) = (widest.ceil() as i32 + 2 * pad, text.height.ceil() as i32 + 2 * up + 2);
     // (a text far beyond any screen is cut rather than taking all the memory)
     let (w, h) = (w.clamp(1, 16_384), h.clamp(1, 16_384));
     let mut a = vec![0u8; w as usize * h as usize];
     for row in &text.rows {
         // (a little more than the row, for what hangs below or leans above)
-        let margin = (row.height * 0.15).ceil() as i32;
+        let margin = (row.height * 0.4).ceil() as i32;
         let top = row.top.floor() as i32 - margin;
         let band_h = row.height.ceil() as i32 + 2 * margin + 1;
         let (bw, bh) = (w * SUPER, band_h * SUPER);
@@ -218,7 +219,7 @@ pub fn render(text: &Layout) -> Option<Mask> {
         // (the DIB is B G R x, zeroed by the system)
         let px = unsafe { std::slice::from_raw_parts(band.bits, bw as usize * bh as usize * 4) };
         for y in 0..band_h {
-            let to = top + y;
+            let to = top + up + y;
             if to < 0 || to >= h {
                 continue;
             }
@@ -238,7 +239,7 @@ pub fn render(text: &Layout) -> Option<Mask> {
             let _ = DeleteObject(HGDIOBJ(band.bmp.0));
         }
     }
-    Some(Mask { w: w as u32, h: h as u32, a, left: pad })
+    Some(Mask { w: w as u32, h: h as u32, a, left: pad, up })
 }
 
 #[cfg(test)]
@@ -266,7 +267,7 @@ mod tests {
         let (one, forty) = (plain("m", 16.0).width, plain(&"m".repeat(40), 16.0).width);
         assert!((forty - 40.0 * one).abs() < 1.0, "{forty} {one}");
         let mut gdi = Gdi::new().unwrap();
-        let face = Face { weight: 400, italic: false, mono: false };
+        let face = Face { weight: 400, italic: false, mono: false, font: TextFont::Normal };
         assert_eq!(gdi.ends("a\u{1F600}b", face, 20.0).len(), 3, "one end per char, also beyond UTF-16's first plane");
     }
 
@@ -282,10 +283,10 @@ mod tests {
     }
 
     /// Left, top, right and bottom of the ink, from the text box's top-left.
-    fn bounds(w: i32, a: &[u8], left: i32) -> [i32; 4] {
+    fn bounds(w: i32, a: &[u8], left: i32, up: i32) -> [i32; 4] {
         let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
         for (i, _) in a.iter().enumerate().filter(|(_, v)| **v > 96) {
-            let (x, y) = (i as i32 % w - left, i as i32 / w);
+            let (x, y) = (i as i32 % w - left, i as i32 / w - up);
             b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
         }
         b
@@ -297,7 +298,7 @@ mod tests {
     fn a_short_plain_text_stands_where_it_did() {
         for em in [16.0f32, 22.0, 32.0] {
             let mut gdi = Gdi::new().unwrap();
-            let face = Face { weight: 600, italic: false, mono: false };
+            let face = Face { weight: 600, italic: false, mono: false, font: TextFont::Normal };
             let (w, h) = (300, 60);
             gdi.select(face, em as i32, false);
             let band = Band::new(gdi.dc, w, h).unwrap();
@@ -313,13 +314,13 @@ mod tests {
                 let _ = GdiFlush();
             }
             let px = unsafe { std::slice::from_raw_parts(band.bits, (w * h * 4) as usize) };
-            let before = bounds(w, &px.chunks_exact(4).map(|p| p[1]).collect::<Vec<_>>(), 0);
+            let before = bounds(w, &px.chunks_exact(4).map(|p| p[1]).collect::<Vec<_>>(), 0, 0);
             unsafe {
                 SelectObject(gdi.dc, old);
                 let _ = DeleteObject(HGDIOBJ(band.bmp.0));
             }
             let now = render(&plain("OK label", em)).unwrap();
-            let now = bounds(now.w as i32, &now.a, now.left);
+            let now = bounds(now.w as i32, &now.a, now.left, now.up);
             for (a, b) in before.iter().zip(now) {
                 assert!((a - b).abs() <= 2, "at {em}: {before:?} and {now:?}");
             }
@@ -338,7 +339,7 @@ mod tests {
         let draw = |style: Style| {
             let lines = [SourceLine { range: 0..6, kind: LineKind::Plain, spans: vec![Span { range: 0..6, style }] }];
             let mut gdi = Gdi::new().unwrap();
-            render(&layout("mile i", &lines, Setting { em: 32.0, width: None, markdown: true }, &mut gdi)).unwrap()
+            render(&layout("mile i", &lines, Setting { em: 32.0, width: None, markdown: true, font: TextFont::Normal }, &mut gdi)).unwrap()
         };
         let regular = draw(Style::default());
         for (name, style) in [
@@ -354,5 +355,16 @@ mod tests {
         }
         assert!(ink(&draw(Style { bold: true, ..Style::default() })) > ink(&regular));
         assert!(ink(&draw(Style { strike: true, ..Style::default() })) > ink(&regular));
+    }
+
+    #[test]
+    fn a_hand_drawn_descender_is_not_cut_off() {
+        let mut gdi = Gdi::new().unwrap();
+        let set = Setting { em: 44.0, width: None, markdown: false, font: TextFont::Hand };
+        let text = layout("gjpqy", &markup::plain("gjpqy"), set, &mut gdi);
+        let m = render(&text).unwrap();
+        let inked = |y: u32| (0..m.w).any(|x| m.a[(y * m.w + x) as usize] > 32);
+        let lowest = (0..m.h).rev().find(|&y| inked(y)).unwrap();
+        assert!(lowest as f32 - m.up as f32 > text.height - 1.0 && lowest + 1 < m.h, "{lowest} of {} up {} height {}", m.h, m.up, text.height);
     }
 }

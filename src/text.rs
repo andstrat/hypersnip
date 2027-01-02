@@ -1,6 +1,11 @@
 //! Every string the interface shows, in one place. Each goes through `t!` (see `i18n.rs`); the keys are English and are listed in
 //! `i18n_en.rs` and `locales/_source.json` (a test checks the three agree).
 
+use crate::annot::boxed::{BoxChoice, Pattern, TextSize};
+use crate::annot::shapes::Heading;
+use crate::annot::text_layout::{Align, TextFont};
+use crate::annot::line::{Choice, Dash, End, Route};
+use crate::annot::model::Layer;
 use crate::annot::model::{CensorMode, Tool};
 use crate::i18n::{fill, t};
 
@@ -301,6 +306,7 @@ pub fn tool_name(tool: Tool) -> &'static str {
         Tool::Line => t!("Line"),
         Tool::Rect => t!("Rectangle"),
         Tool::Ellipse => t!("Ellipse"),
+        Tool::Shape => t!("Shapes"),
         Tool::Text => t!("Text"),
         Tool::Pencil => t!("Pencil"),
         Tool::Marker => t!("Marker"),
@@ -339,6 +345,246 @@ pub fn background_tip() -> &'static str {
 }
 pub fn number_connect_tip() -> &'static str {
     t!("Connect steps")
+}
+pub fn line_options() -> &'static str {
+    t!("Line options")
+}
+pub fn line_route() -> &'static str {
+    t!("Route")
+}
+pub fn line_style() -> &'static str {
+    t!("Style")
+}
+pub fn line_start() -> &'static str {
+    t!("Start")
+}
+pub fn line_end() -> &'static str {
+    t!("End")
+}
+pub fn line_choice(choice: Choice) -> &'static str {
+    match choice {
+        Choice::Route(Route::Straight) => t!("Straight"),
+        Choice::Route(Route::Elbow) => t!("Elbow"),
+        Choice::Route(Route::Curved) => t!("Curved"),
+        Choice::Dash(Dash::Solid) => t!("Solid"),
+        Choice::Dash(Dash::Dashed) => t!("Dashed"),
+        Choice::Dash(Dash::Dotted) => t!("Dotted"),
+        Choice::Start(end) | Choice::End(end) => match end {
+            End::None => t!("None"),
+            End::Arrow => t!("Arrow"),
+            End::OpenArrow => t!("Open arrow"),
+            End::Triangle => t!("Hollow triangle"),
+            End::Diamond => t!("Diamond"),
+            End::HollowDiamond => t!("Hollow diamond"),
+            End::Circle => t!("Circle"),
+            End::Bar => t!("Bar"),
+        },
+    }
+}
+pub fn box_options() -> &'static str {
+    t!("Rectangle options")
+}
+pub fn box_border() -> &'static str {
+    t!("Border")
+}
+pub fn box_corners() -> &'static str {
+    t!("Corners")
+}
+pub fn box_fill() -> &'static str {
+    t!("Fill")
+}
+pub fn box_fill_colour() -> &'static str {
+    t!("Fill colour")
+}
+pub fn box_ground() -> &'static str {
+    t!("Background colour")
+}
+/// The same in front of its row, where there is room for one word.
+pub fn box_ground_short() -> &'static str {
+    t!("Background")
+}
+pub fn shape_options() -> &'static str {
+    t!("Shape options")
+}
+pub fn box_font() -> &'static str {
+    t!("Font")
+}
+pub fn box_text_size() -> &'static str {
+    t!("Text size")
+}
+pub fn box_align() -> &'static str {
+    t!("Align")
+}
+pub fn box_layer() -> &'static str {
+    t!("Layer")
+}
+pub fn opacity() -> &'static str {
+    t!("Opacity")
+}
+pub fn box_choice(choice: BoxChoice) -> &'static str {
+    match choice {
+        BoxChoice::Dash(d) => line_choice(Choice::Dash(d)),
+        BoxChoice::Corners(0) => t!("Sharp corners"),
+        BoxChoice::Corners(1) => t!("Small corners"),
+        BoxChoice::Corners(_) => t!("Large corners"),
+        BoxChoice::Pattern(None) => t!("No fill"),
+        BoxChoice::Pattern(Some(p)) => match p {
+            Pattern::Hachure => t!("Hachure"),
+            Pattern::Solid => t!("Solid fill"),
+            Pattern::Zigzag => t!("Zigzag"),
+            Pattern::CrossHatch => t!("Cross-hatch"),
+            Pattern::Dots => t!("Dots"),
+            Pattern::Sunburst => t!("Sunburst"),
+            Pattern::Dashed => t!("Dashed fill"),
+            Pattern::ZigzagLine => t!("Zigzag lines"),
+        },
+        BoxChoice::Paint(None) => t!("Same as the border"),
+        BoxChoice::Paint(Some(_)) => box_fill_colour(),
+        BoxChoice::Ground(None) => t!("No background colour"),
+        BoxChoice::Ground(Some(_)) => box_ground(),
+        BoxChoice::Opacity(_) => opacity(),
+        BoxChoice::Across(Align::Start) => t!("Align left"),
+        BoxChoice::Across(Align::Middle) => t!("Align centre"),
+        BoxChoice::Across(Align::End) => t!("Align right"),
+        BoxChoice::Down(Align::Start) => t!("Align top"),
+        BoxChoice::Down(Align::Middle) => t!("Align middle"),
+        BoxChoice::Down(Align::End) => t!("Align bottom"),
+        BoxChoice::Size(TextSize::S) => t!("Small text"),
+        BoxChoice::Size(TextSize::M) => t!("Medium text"),
+        BoxChoice::Size(TextSize::L) => t!("Large text"),
+        BoxChoice::Size(TextSize::XL) => t!("Very large text"),
+        BoxChoice::Font(TextFont::Normal) => t!("Normal font"),
+        BoxChoice::Font(TextFont::Hand) => t!("Hand-drawn font"),
+        BoxChoice::Font(TextFont::Code) => t!("Code font"),
+        BoxChoice::Font(TextFont::Serif) => t!("Serif font"),
+    }
+}
+pub fn heading(h: Heading) -> &'static str {
+    match h {
+        Heading::Basic => t!("Basic"),
+        Heading::Arrows => t!("Arrows"),
+        Heading::Flowchart => t!("Flowchart"),
+        Heading::Callouts => t!("Call-outs"),
+    }
+}
+/// The name of a picker entry; empty for an id that is none.
+pub fn shape_name(id: &str) -> &'static str {
+    match id {
+        "rect" => t!("Rectangle"),
+        "roundrect" => t!("Rounded Rectangle"),
+        "oval" => t!("Oval"),
+        "snip1" => t!("Snip Single Corner"),
+        "snip2" => t!("Snip Same Side Corners"),
+        "snipdiag" => t!("Snip Diagonal Corners"),
+        "sniproundrect" => t!("Snip and Round Single Corner"),
+        "round1" => t!("Round Single Corner"),
+        "round2" => t!("Round Same Side Corners"),
+        "rounddiag" => t!("Round Diagonal Corners"),
+        "triangle" => t!("Triangle"),
+        "righttriangle" => t!("Right Triangle"),
+        "parallelogram" => t!("Parallelogram"),
+        "trapezoid" => t!("Trapezoid"),
+        "diamond" => t!("Diamond"),
+        "pentagon" => t!("Regular Pentagon"),
+        "hexagon" => t!("Hexagon"),
+        "heptagon" => t!("Heptagon"),
+        "octagon" => t!("Octagon"),
+        "decagon" => t!("Decagon"),
+        "dodecagon" => t!("Dodecagon"),
+        "pie" => t!("Pie"),
+        "chord" => t!("Chord"),
+        "teardrop" => t!("Teardrop"),
+        "frame" => t!("Frame"),
+        "halfframe" => t!("Half Frame"),
+        "lshape" => t!("L-Shape"),
+        "diagstripe" => t!("Diagonal Stripe"),
+        "cross" => t!("Cross"),
+        "plaque" => t!("Plaque"),
+        "can" => t!("Can"),
+        "cube" => t!("Cube"),
+        "bevel" => t!("Bevel"),
+        "rightarrow" => t!("Right Arrow"),
+        "leftarrow" => t!("Left Arrow"),
+        "uparrow" => t!("Up Arrow"),
+        "downarrow" => t!("Down Arrow"),
+        "leftrightarrow" => t!("Left-Right Arrow"),
+        "updownarrow" => t!("Up-Down Arrow"),
+        "quadarrow" => t!("Quad Arrow"),
+        "leftrightuparrow" => t!("Left-Right-Up Arrow"),
+        "bentarrow" => t!("Bent Arrow"),
+        "uturnarrow" => t!("U-Turn Arrow"),
+        "leftuparrow" => t!("Left-Up Arrow"),
+        "bentuparrow" => t!("Bent-Up Arrow"),
+        "curvedright" => t!("Curved Right Arrow"),
+        "curvedleft" => t!("Curved Left Arrow"),
+        "curvedup" => t!("Curved Up Arrow"),
+        "curveddown" => t!("Curved Down Arrow"),
+        "stripedarrow" => t!("Striped Right Arrow"),
+        "notchedarrow" => t!("Notched Right Arrow"),
+        "homeplate" => t!("Pentagon Arrow"),
+        "chevron" => t!("Chevron"),
+        "circulararrow" => t!("Circular Arrow"),
+        "rightarrowbox" => t!("Right Arrow Box"),
+        "leftarrowbox" => t!("Left Arrow Box"),
+        "uparrowbox" => t!("Up Arrow Box"),
+        "downarrowbox" => t!("Down Arrow Box"),
+        "leftrightarrowbox" => t!("Left-Right Arrow Box"),
+        "quadarrowbox" => t!("Quad Arrow Box"),
+        "process" => t!("Process"),
+        "alternateProcess" => t!("Alternate Process"),
+        "decision" => t!("Decision"),
+        "data" => t!("Data"),
+        "predefined" => t!("Predefined Process"),
+        "internalstorage" => t!("Internal Storage"),
+        "document" => t!("Document"),
+        "multidocument" => t!("Multidocument"),
+        "terminator" => t!("Terminator"),
+        "preparation" => t!("Preparation"),
+        "manualinput" => t!("Manual Input"),
+        "manualoperation" => t!("Manual Operation"),
+        "connector" => t!("Connector"),
+        "offpage" => t!("Off-page Connector"),
+        "card" => t!("Card"),
+        "tape" => t!("Punched Tape"),
+        "summingjunction" => t!("Summing Junction"),
+        "orjunction" => t!("Or"),
+        "collate" => t!("Collate"),
+        "sort" => t!("Sort"),
+        "extract" => t!("Extract"),
+        "merge" => t!("Merge"),
+        "storeddata" => t!("Stored Data"),
+        "delay" => t!("Delay"),
+        "sequentialstorage" => t!("Sequential Access Storage"),
+        "magneticDisk" => t!("Magnetic Disk"),
+        "directstorage" => t!("Direct Access Storage"),
+        "display" => t!("Display"),
+        "bubblerect" => t!("Rectangular Speech Bubble"),
+        "bubbleround" => t!("Rounded Speech Bubble"),
+        "bubbleoval" => t!("Oval Speech Bubble"),
+        "bubblecloud" => t!("Cloud Call-out"),
+        "callout1" => t!("Line Call-out 1"),
+        "callout2" => t!("Line Call-out 2"),
+        "callout3" => t!("Line Call-out 3"),
+        "accentcallout1" => t!("Accent Call-out 1"),
+        "accentcallout2" => t!("Accent Call-out 2"),
+        "accentcallout3" => t!("Accent Call-out 3"),
+        "barecallout1" => t!("No Border Call-out 1"),
+        "barecallout2" => t!("No Border Call-out 2"),
+        "barecallout3" => t!("No Border Call-out 3"),
+        "boxaccentcallout1" => t!("Border and Accent Call-out 1"),
+        "boxaccentcallout2" => t!("Border and Accent Call-out 2"),
+        "boxaccentcallout3" => t!("Border and Accent Call-out 3"),
+        "foldedCorner" => t!("Folded Corner"),
+        _ => "",
+    }
+}
+pub fn layer(to: Layer) -> &'static str {
+    match to {
+        Layer::Back => t!("To back"),
+        Layer::Backward => t!("One step back"),
+        Layer::Forward => t!("One step forward"),
+        Layer::Front => t!("To front"),
+    }
 }
 pub fn size_name(ix: usize) -> &'static str {
     match ix {

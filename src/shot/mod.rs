@@ -76,7 +76,7 @@ use crate::win::monitors::MonitorInfo;
 use crate::annot::input::{self, Command};
 use crate::annot::model::{Color, Item, Tool};
 use annot_bar::{AnnotBarView, BarAction};
-use annotate::Annot;
+use annotate::{Annot, Options};
 use finish::{Output, Source};
 use notice::NoticeView;
 use ocr_view::OcrView;
@@ -740,10 +740,50 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
         Step::Style(button) => annot_do(BarAction::Style(button), cx),
         Step::Background => annot_do(BarAction::ToggleBackground, cx),
         Step::Press(at) => test_press(at, cx),
+        Step::LineOptions => annot_do(BarAction::LineOptions, cx),
+        Step::Line(choice) => annot_do(BarAction::Line(choice), cx),
+        Step::BoxOptions => annot_do(BarAction::BoxOptions, cx),
+        Step::Picker => annot_do(BarAction::Picker, cx),
+        Step::Shape(entry) => annot_do(BarAction::Shape(entry), cx),
+        Step::Tip(at) => {
+            let grip = state.read(cx).annot.as_ref().and_then(|a| {
+                let it = a.doc.item(a.doc.selected?)?;
+                a.doc.grips_of(it).into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Tip).map(|(_, p)| a.to_screen(p))
+            });
+            if let Some(from) = grip {
+                let to = (at.0 as f32, at.1 as f32);
+                annot_pointer(Ptr::Down, from, false, 1, cx);
+                annot_pointer(Ptr::Move, to, false, 1, cx);
+                annot_pointer(Ptr::Up, to, false, 1, cx);
+            }
+        }
+        Step::Box(choice) => annot_do(BarAction::Box(choice), cx),
+        Step::Layer(to) => annot_do(BarAction::Layer(to), cx),
+        Step::Double(at) => {
+            for clicks in [1, 2] {
+                annot_pointer(Ptr::Down, (at.0 as f32, at.1 as f32), false, clicks, cx);
+                annot_pointer(Ptr::Up, (at.0 as f32, at.1 as f32), false, clicks, cx);
+            }
+        }
+        Step::Angle(degrees) => {
+            // (the rotation handle is dragged round the middle by what is missing)
+            let grip = state.read(cx).annot.as_ref().and_then(|a| {
+                let it = a.doc.item(a.doc.selected?)?;
+                let crate::annot::model::Kind::Boxed(b) = &it.kind else { return None };
+                let from = a.doc.grips_of(it).into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Rotate)?.1;
+                let to = crate::annot::boxed::turn(from, b.middle(), (degrees as f32).to_radians() - b.angle);
+                Some((a.to_screen(from), a.to_screen(to)))
+            });
+            if let Some((from, to)) = grip {
+                annot_pointer(Ptr::Down, from, false, 1, cx);
+                annot_pointer(Ptr::Move, to, false, 1, cx);
+                annot_pointer(Ptr::Up, to, false, 1, cx);
+            }
+        }
         Step::Width(x) => {
             let grip = state.read(cx).annot.as_ref().and_then(|a| {
                 let it = a.doc.item(a.doc.selected?)?;
-                it.grips().into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Width).map(|(_, p)| a.to_screen(p))
+                it.grips(a.doc.reach_unit()).into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Width).map(|(_, p)| a.to_screen(p))
             });
             if let Some(g) = grip {
                 let to = (x as f32, g.1);
@@ -758,7 +798,7 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
                 let lit: Vec<_> = crate::annot::markup::Button::ALL.into_iter().filter(|b| d.style_lit(*b)).collect();
                 match d.editor() {
                     Some(e) => format!("typing text={:?} selected={:?} caret={} lit={lit:?} box={:?}", e.text(), e.selected(), e.caret(), d.editing().and_then(|id| d.item(id)).map(|i| i.bounds())),
-                    None => format!("not typing, {} items", d.items.len()),
+                    None => format!("not typing, {} items, selected={:?}, options open={:?} {:?}", d.items.len(), d.selected.and_then(|id| d.item(id)).map(|i| &i.kind), a.panel, d.line_look()),
                 }
             });
             log::warn!("test state: {}", line.unwrap_or_default());
@@ -814,6 +854,7 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
     let markdown = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.markdown);
     state.update(cx, |s, cx| {
         let mut annot = Annot::new(region, limit, m.scale);
+        annot.bar = plan::annot_bar_rect(&region, &m);
         annot.doc.markdown = markdown;
         s.annot = Some(annot);
         cx.notify();
@@ -875,6 +916,10 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, clicks: usize
     let mut view_only = false;
     let done = state.update(cx, |s, cx| {
         let a = s.annot.as_mut()?;
+        // (a press on the picture closes the options, and does what it does without them)
+        if kind == Ptr::Down {
+            a.panel = None;
+        }
         let shift = shift && a.stepped != Some((p.0.round() as i32, p.1.round() as i32));
         // Zoomed in, the pointer is a screen point and everything below works in picture points. A press outside the snip is
         // nothing; a drag stops at its edge.
@@ -1023,6 +1068,11 @@ fn annot_after(cx: &mut App) {
         if !a.gesture.active() {
             a.refresh_patches(&sources);
         }
+        // (what they were open for is gone: one panel never turns into the other)
+        let picking = a.panel == Some(Options::Shapes) && a.doc.tool == Tool::Shape && a.doc.selected.is_none();
+        if a.panel != a.options_offered() && !picking {
+            a.panel = None;
+        }
         cx.notify();
         Some(a.doc.editing().is_some())
     });
@@ -1079,14 +1129,7 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
         }
         match cmd {
             Command::Tool(t) => {
-                a.doc.finish_edit();
-                a.gesture.abort(&mut a.doc);
-                a.doc.tool = t;
-                a.doc.area = None;
-                // (a drawing tool starts afresh: the colour and size it is given must not recolour the item last drawn)
-                if t != Tool::Select {
-                    a.doc.selected = None;
-                }
+                a.pick_tool(t);
             }
             Command::Undo => {
                 a.gesture.abort(&mut a.doc);
@@ -1103,12 +1146,7 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
                 a.doc.paste();
             }
             Command::Escape => {
-                // a drag in the air is dropped first, then the typing ends, then the selection goes, and only then the snip is cancelled
-                if a.gesture.active() {
-                    a.gesture.abort(&mut a.doc);
-                } else if !a.doc.escape() {
-                    cancel_it = true;
-                }
+                cancel_it = !a.escape();
             }
             Command::Type(t) => {
                 a.doc.type_text(&t);
@@ -1229,6 +1267,61 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
             state.update(cx, |s, cx| {
                 if let Some(a) = s.annot.as_mut() {
                     a.doc.style(button);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Picker => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.picker_button();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Shape(entry) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.choose_shape(entry);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::LineOptions | BarAction::BoxOptions => {
+            let options = if action == BarAction::LineOptions { Options::Line } else { Options::Box };
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.panel = (a.panel != Some(options)).then_some(options);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Line(choice) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.choose_line(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Box(choice) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.choose_box(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Layer(to) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.reorder(to);
                 }
                 cx.notify();
             });
