@@ -25,6 +25,8 @@ enum Drag {
     Lift { from: PtF },
     MoveItem { id: u32, from: PtF, orig: Item, pushed: bool, was_selected: bool },
     GripItem { id: u32, grip: Grip, from: PtF, orig: Item, pushed: bool },
+    /// In crop mode: the picture is slid under the piece's frame.
+    Slide { id: u32, from: PtF, orig: Item, pushed: bool },
     /// A line's text, slid along the line. `at`: where it stood, `press`: the place of the line nearest the press, so that it does
     /// not jump to the pointer.
     Label { id: u32, from: PtF, orig: Item, at: f32, press: f32, pushed: bool },
@@ -123,12 +125,33 @@ impl Gesture {
         let on_label = |i: &Item| matches!(&i.kind, Kind::Arrow(s) | Kind::Line(s) if s.text_at(p, i.width, near));
         let drawing_lines = matches!(d.tool, Tool::Arrow | Tool::Line);
         let drawing_boxes = matches!(d.tool, Tool::Rect | Tool::Ellipse | Tool::Shape);
-        let held = |i: &&Item| d.tool == Tool::Select || (drawing_lines && is_line(i)) || (drawing_boxes && matches!(i.kind, Kind::Boxed(_)));
+        // (a piece just lifted is selected while the area tool is still on)
+        let held = |i: &&Item| {
+            d.tool == Tool::Select || (drawing_lines && is_line(i)) || (drawing_boxes && matches!(i.kind, Kind::Boxed(_))) || (d.tool == Tool::Area && matches!(i.kind, Kind::Piece { .. }))
+        };
         if let Some(it) = d.selected.and_then(|id| d.item(id)).filter(held).cloned() {
             let reach = 7.0 * d.reach_unit();
             // (a handle in the middle of a part gives way to a double click, which types, and to the line's text)
             let gives_way = |g: Grip| is_line(&it) && matches!(g, Grip::NewBend(_) | Grip::Middle) && (clicks >= 2 || on_label(&it));
-            if let Some((grip, _)) = d.grips_of(&it).into_iter().find(|(g, q)| dist(*q, p) <= reach && !gives_way(*g)) {
+            // (a piece so small that its corners reach its middle is still moved by its middle)
+            let middle = matches!(it.kind, Kind::Piece { .. }).then(|| it.picture_rect()).map(|r| ((r.l + r.r) / 2.0, (r.t + r.b) / 2.0));
+            let moves = |q: PtF| middle.is_some_and(|m| dist(m, p) < dist(q, p));
+            // (crop marks are taken where they are drawn: the one nearest the press, an earlier one before a later)
+            let cropping = d.cropping() == Some(it.id);
+            let unit = d.reach_unit();
+            let off_mark = |g: Grip, q: PtF| {
+                let Grip::Edge(h) = g else { return f32::INFINITY };
+                let from = ((p.0 - q.0) / unit, (p.1 - q.1) / unit);
+                let off = |r: FRect| dist(from, (from.0.clamp(r.l, r.r), from.1.clamp(r.t, r.b)));
+                crate::annot::model::crop_mark(h).into_iter().map(off).fold(f32::INFINITY, f32::min)
+            };
+            let taken = if cropping {
+                let near = d.grips_of(&it).into_iter().map(|(g, q)| (off_mark(g, q), g, q)).filter(|(off, ..)| *off <= crate::annot::model::CROP_REACH);
+                near.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, g, q)| (g, q))
+            } else {
+                d.grips_of(&it).into_iter().find(|(g, q)| dist(*q, p) <= reach && !gives_way(*g) && !moves(*q))
+            };
+            if let Some((grip, _)) = taken {
                 if clicks >= 2 && d.remove_bend(it.id, grip) {
                     self.drag = Drag::Idle;
                 } else {
@@ -137,6 +160,24 @@ impl Gesture {
                 return;
             }
         }
+        // in crop mode a press on no handle slides the picture; outside the frame it only leaves the mode
+        if let Some(id) = d.cropping()
+            && let Some(orig) = d.item(id).cloned()
+        {
+            let frame = orig.picture_rect();
+            if frame.contains(p) {
+                self.drag = Drag::Slide { id, from: p, orig, pushed: false };
+            } else {
+                // (a press that just missed a handle does not leave the mode)
+                if !frame.inflate(crate::annot::model::CROP_REACH * d.reach_unit()).contains(p) {
+                    d.crop = None;
+                }
+                self.drag = Drag::Idle;
+            }
+            return;
+        }
+        // (a mode left behind does not come back when its piece is clicked again)
+        d.crop = None;
         // a double click types into a line or a rectangle (after the selected item's grips; a text or marker inside keeps its own)
         if clicks >= 2
             && (d.tool == Tool::Select || drawing_boxes || drawing_lines)
@@ -355,17 +396,44 @@ impl Gesture {
                 let delta = d.keep_inside(&orig, delta);
                 d.replace_item(id, orig.moved(delta));
             }
+            Drag::Slide { id, from, orig, pushed } => {
+                if !pushed && dist(p, from) < CLICK_PX * unit {
+                    return;
+                }
+                let now = d.slid_piece(&orig, from, p);
+                if !pushed {
+                    // (a picture shown whole has nowhere to go: no step for nothing)
+                    if now == orig {
+                        return;
+                    }
+                    d.push_undo();
+                    self.drag = Drag::Slide { id, from, orig, pushed: true };
+                }
+                d.replace_item(id, now);
+            }
             Drag::GripItem { id, grip, from, orig, pushed } => {
                 // (an angle is read from where the pointer is: pushed back into the snip it would bend)
                 let p = if grip == Grip::Rotate { p } else { clamp_into(p, &d.sel) };
                 if !pushed && dist(p, from) < CLICK_PX * unit {
                     return;
                 }
+                // (a side that is shown whole cannot be pulled further out: no step for nothing)
+                if !pushed
+                    && d.cropping() == Some(id)
+                    && let Grip::Edge(h) = grip
+                    && d.cropped_piece(&orig, h, from, p) == orig
+                {
+                    return;
+                }
                 if !pushed {
                     d.push_undo();
                     self.drag = Drag::GripItem { id, grip, from, orig: orig.clone(), pushed: true };
                 }
-                let mut now = drag_box(&orig, grip, from, p, shift).unwrap_or_else(|| orig.with_grip(grip, p, shift));
+                let mut now = match (&orig.kind, grip) {
+                    (Kind::Piece { .. }, Grip::Edge(h)) if d.cropping() == Some(orig.id) => d.cropped_piece(&orig, h, from, p),
+                    (Kind::Piece { .. }, Grip::Edge(h)) => d.resized_piece(&orig, h, from, p),
+                    _ => drag_box(&orig, grip, from, p, shift).unwrap_or_else(|| orig.with_grip(grip, p, shift)),
+                };
                 if grip == Grip::Tip
                     && let Kind::Boxed(b) = &mut now.kind
                     && let Some(tip) = b.tip_at()
@@ -444,7 +512,7 @@ impl Gesture {
                 if pushed { Done::Changed } else { Done::Nothing }
             }
             Drag::Select { .. } => Done::Nothing,
-            Drag::Label { pushed, .. } | Drag::Width { pushed, .. } | Drag::GripItem { pushed, .. } | Drag::ResizeSel { pushed, .. } | Drag::MoveSel { pushed, .. } => {
+            Drag::Label { pushed, .. } | Drag::Width { pushed, .. } | Drag::GripItem { pushed, .. } | Drag::Slide { pushed, .. } | Drag::ResizeSel { pushed, .. } | Drag::MoveSel { pushed, .. } => {
                 if pushed { Done::Changed } else { Done::Nothing }
             }
         }
@@ -453,6 +521,15 @@ impl Gesture {
     /// Whether the area's rectangle is being dragged out.
     pub fn choosing_area(&self) -> bool {
         matches!(self.drag, Drag::Area { .. })
+    }
+
+    /// The piece whose size or shown part is being dragged.
+    pub fn resizing_piece(&self) -> Option<u32> {
+        match &self.drag {
+            Drag::GripItem { id, orig, .. } if matches!(orig.kind, Kind::Piece { .. }) => Some(*id),
+            Drag::Slide { id, .. } => Some(*id),
+            _ => None,
+        }
     }
 
     /// Whether a piece is being moved.
@@ -511,6 +588,212 @@ mod tests {
         g.press(d, from, shift);
         g.moved(d, ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0), shift);
         g.released(d, to, shift)
+    }
+
+    /// A 100 x 60 piece at (200, 200) of a snip from (100, 100) to (500, 400), selected.
+    fn with_piece(d: &mut Doc) -> u32 {
+        let it = d.new_item(Kind::piece((200.0, 200.0), Bitmap::new(100, 60, vec![255; 24_000])));
+        let id = d.add(it);
+        d.selected = Some(id);
+        id
+    }
+
+    fn piece_rect(d: &Doc) -> (f32, f32, f32, f32) {
+        let r = d.items[0].picture_rect();
+        (r.l, r.t, r.r, r.b)
+    }
+
+    fn pull(d: &mut Doc, from: PtF, to: PtF) {
+        let mut g = Gesture::default();
+        g.press(d, from, false);
+        g.moved(d, to, false);
+        g.released(d, to, false);
+    }
+
+    fn shown_part(d: &Doc) -> (u32, u32, u32, u32) {
+        let Kind::Piece { shown: s, .. } = &d.items[0].kind else { panic!() };
+        (s.x, s.y, s.w, s.h)
+    }
+
+    #[test]
+    fn a_side_of_a_piece_cuts_it_off_and_brings_it_back_and_no_further() {
+        // (side grip, dragged by, the rectangle then, the part of the bitmap then)
+        for (grip, by, rect, part) in [
+            ((300.0, 230.0), (-40.0, 7.0), (200.0, 200.0, 260.0, 260.0), (0, 0, 60, 60)),
+            ((200.0, 230.0), (40.0, 7.0), (240.0, 200.0, 300.0, 260.0), (40, 0, 60, 60)),
+            ((250.0, 200.0), (7.0, 20.0), (200.0, 220.0, 300.0, 260.0), (0, 20, 100, 40)),
+            ((250.0, 260.0), (7.0, -20.0), (200.0, 200.0, 300.0, 240.0), (0, 0, 100, 40)),
+        ] {
+            let mut d = doc();
+            with_piece(&mut d);
+            d.tool = Tool::Select;
+            d.toggle_crop();
+            let to = (grip.0 + by.0, grip.1 + by.1);
+            pull(&mut d, grip, to);
+            assert_eq!((piece_rect(&d), shown_part(&d)), (rect, part), "{grip:?}");
+            // far outward again: the whole picture, not more
+            let back = (to.0 - 10.0 * by.0, to.1 - 10.0 * by.1);
+            pull(&mut d, to, if by.0.abs() > by.1.abs() { (back.0, to.1) } else { (to.0, back.1) });
+            assert_eq!((piece_rect(&d), shown_part(&d)), ((200.0, 200.0, 300.0, 260.0), (0, 0, 100, 60)), "{grip:?}");
+            d.undo();
+            assert_eq!(shown_part(&d), part, "one step a drag");
+        }
+    }
+
+    #[test]
+    fn a_corner_crops_two_edges_and_a_drag_inside_slides_the_picture_under_the_frame() {
+        let mut d = doc();
+        with_piece(&mut d);
+        d.tool = Tool::Select;
+        d.toggle_crop();
+        pull(&mut d, (300.0, 260.0), (260.0, 240.0));
+        assert_eq!((piece_rect(&d), shown_part(&d)), ((200.0, 200.0, 260.0, 240.0), (0, 0, 60, 40)));
+        // the picture goes left and up: its right and lower part comes into the frame, no further than its edges
+        pull(&mut d, (230.0, 220.0), (220.0, 215.0));
+        assert_eq!((piece_rect(&d), shown_part(&d)), ((200.0, 200.0, 260.0, 240.0), (10, 5, 60, 40)));
+        pull(&mut d, (230.0, 220.0), (100.0, 100.0));
+        assert_eq!(shown_part(&d), (40, 20, 60, 40));
+        d.undo();
+        assert_eq!((shown_part(&d), d.cropping().is_some()), ((10, 5, 60, 40), true), "one step a slide");
+    }
+
+    #[test]
+    fn crop_mode_ends_by_escape_a_press_outside_or_losing_the_piece_and_outside_it_the_sides_are_no_handles() {
+        let mut d = doc();
+        let id = with_piece(&mut d);
+        d.tool = Tool::Select;
+        assert_eq!(d.grips_of(d.item(id).unwrap()).len(), 4);
+        d.toggle_crop();
+        assert_eq!(d.grips_of(d.item(id).unwrap()).len(), 8);
+        assert!(d.escape());
+        assert_eq!((d.cropping(), d.selected), (None, Some(id)));
+        d.toggle_crop();
+        pull(&mut d, (400.0, 350.0), (420.0, 370.0));
+        assert_eq!((d.cropping(), d.selected, piece_rect(&d)), (None, Some(id), (200.0, 200.0, 300.0, 260.0)), "the press only leaves");
+        d.toggle_crop();
+        d.selected = None;
+        assert_eq!(d.cropping(), None);
+        pull(&mut d, (250.0, 230.0), (250.0, 230.0));
+        assert_eq!((d.selected, d.cropping()), (Some(id), None), "clicked again, it is not in crop mode");
+    }
+
+    #[test]
+    fn a_crop_mark_is_grabbed_wherever_it_is_drawn() {
+        let mut d = doc();
+        with_piece(&mut d);
+        d.tool = Tool::Select;
+        d.toggle_crop();
+        // far along the lower right bracket's arm, outside the frame
+        pull(&mut d, (289.0, 262.0), (269.0, 252.0));
+        assert_eq!((shown_part(&d), d.cropping().is_some()), ((0, 0, 80, 50), true));
+        // just outside the frame, beside every mark: nothing is done, and the mode stays
+        pull(&mut d, (222.0, 197.0), (222.0, 225.0));
+        assert_eq!((shown_part(&d), d.cropping().is_some()), ((0, 0, 80, 50), true));
+    }
+
+    #[test]
+    fn a_drag_that_changes_nothing_is_no_undo_step() {
+        let mut d = doc();
+        with_piece(&mut d);
+        d.tool = Tool::Select;
+        d.toggle_crop();
+        let steps = d.undo_depth();
+        // nothing is hidden: the picture cannot slide, and a side cannot be brought back
+        pull(&mut d, (250.0, 230.0), (220.0, 210.0));
+        pull(&mut d, (300.0, 230.0), (340.0, 230.0));
+        assert_eq!(d.undo_depth(), steps);
+    }
+
+    #[test]
+    fn a_thin_strip_of_a_shrunk_piece_keeps_its_scale() {
+        let snip = Rect::new(0, 0, 2400, 1400);
+        let mut d = Doc::new(snip, snip, 1.0, Color(255, 0, 0));
+        let it = d.new_item(Kind::piece((100.0, 100.0), Bitmap::new(1920, 1080, vec![255; 1920 * 1080 * 4])));
+        let id = d.add(it);
+        d.selected = Some(id);
+        // shrunk to about 0.53, then cut down to a strip
+        pull(&mut d, (2020.0, 1180.0), (1118.0, 672.0));
+        d.toggle_crop();
+        let (l, t, r, b) = piece_rect(&d);
+        pull(&mut d, ((l + r) / 2.0, b), ((l + r) / 2.0, t + 21.0));
+        let strip = piece_rect(&d);
+        let mid = (strip.1 + strip.3) / 2.0;
+        pull(&mut d, (strip.2, mid), (strip.2 - 100.0, mid));
+        assert_eq!(piece_rect(&d).2, strip.2 - 100.0, "the edge goes with the pointer");
+        pull(&mut d, (strip.2 - 100.0, mid), (strip.2, mid));
+        assert_eq!(piece_rect(&d), strip, "and back to what it was");
+        pull(&mut d, ((l + r) / 2.0, strip.3), ((l + r) / 2.0, b));
+        assert_eq!(piece_rect(&d), (l, t, r, b));
+    }
+
+    #[test]
+    fn a_crop_keeps_the_scale_a_minimum_and_the_snip_and_a_corner_then_resizes_what_is_shown() {
+        let mut d = doc();
+        with_piece(&mut d);
+        d.tool = Tool::Select;
+        // twice as large, then the right half cut off: still twice as large
+        pull(&mut d, (300.0, 260.0), (400.0, 320.0));
+        d.toggle_crop();
+        pull(&mut d, (400.0, 260.0), (300.0, 260.0));
+        assert_eq!((piece_rect(&d), shown_part(&d)), ((200.0, 200.0, 300.0, 320.0), (0, 0, 50, 60)));
+        d.toggle_crop();
+        pull(&mut d, (300.0, 320.0), (250.0, 260.0));
+        d.toggle_crop();
+        assert_eq!((piece_rect(&d), shown_part(&d)), ((200.0, 200.0, 250.0, 260.0), (0, 0, 50, 60)));
+        // as small as it goes
+        pull(&mut d, (250.0, 230.0), (100.0, 230.0));
+        assert_eq!(shown_part(&d).2, 16);
+        // at the snip's right edge a side cannot be brought back past it
+        d.nudge((1000.0, 0.0));
+        let left = piece_rect(&d).0;
+        pull(&mut d, (500.0, 230.0), (900.0, 230.0));
+        assert_eq!((piece_rect(&d).0, piece_rect(&d).2, shown_part(&d).2), (left, 500.0, 16));
+    }
+
+    #[test]
+    fn each_corner_of_a_piece_resizes_it_in_shape_with_the_opposite_one_fixed() {
+        for (from, to, want) in [
+            ((300., 260.), (350., 270.), (200., 200., 350., 290.)),
+            ((200., 200.), (250., 230.), (250., 230., 300., 260.)),
+            ((300., 200.), (350., 190.), (200., 170., 350., 260.)),
+            ((200., 260.), (150., 270.), (150., 200., 300., 290.)),
+        ] {
+            let (mut d, mut g) = (doc(), Gesture::default());
+            with_piece(&mut d);
+            assert_eq!(drag(&mut g, &mut d, from, to, false), Done::Changed);
+            assert_eq!(piece_rect(&d), want, "from {from:?}");
+            d.undo();
+            assert_eq!(piece_rect(&d), (200., 200., 300., 260.), "one step");
+        }
+    }
+
+    #[test]
+    fn a_resized_piece_neither_flips_nor_vanishes_nor_leaves_the_snip_and_comes_back_as_it_was() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        with_piece(&mut d);
+        // far beyond the opposite corner: the shorter side stops at the minimum
+        drag(&mut g, &mut d, (300., 260.), (110., 110.), false);
+        assert_eq!(piece_rect(&d), (200., 200., 227., 216.));
+        // back by as far as it came: its own size
+        drag(&mut g, &mut d, (227., 216.), (300., 260.), false);
+        assert_eq!(piece_rect(&d), (200., 200., 300., 260.));
+        drag(&mut g, &mut d, (300., 260.), (900., 900.), false);
+        assert_eq!(piece_rect(&d), (200., 200., 500., 380.), "the right edge of the snip stops it");
+    }
+
+    #[test]
+    fn a_tiny_piece_is_moved_by_its_middle_and_a_lifted_one_is_resized_with_the_area_tool() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        let it = d.new_item(Kind::piece((200.0, 200.0), Bitmap::new(6, 6, vec![255; 144])));
+        let id = d.add(it);
+        d.selected = Some(id);
+        drag(&mut g, &mut d, (203., 203.), (253., 253.), false);
+        assert_eq!(piece_rect(&d), (250., 250., 256., 256.));
+        let (mut d, mut g) = (doc(), Gesture::default());
+        with_piece(&mut d);
+        d.tool = Tool::Area;
+        drag(&mut g, &mut d, (300., 260.), (350., 290.), false);
+        assert_eq!(piece_rect(&d), (200., 200., 350., 290.));
     }
 
     #[test]

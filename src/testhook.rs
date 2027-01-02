@@ -18,6 +18,9 @@
 //! `opacity=N`, `ground=none|R,G,B` (the background colour), `layer=back|backward|forward|front`,
 //! `picker` (the Shapes tool's button), `shape=ID` (a shape chosen in the picker, by its id in `shapes.rs`), `tip=X,Y` (drags the
 //! selected call-out's tip there), `angle=DEGREES` (drags the selected rectangle's rotation handle there),
+//! `keep` (Shift+K), `buffer` (K), `insert=N` and `unkeep=N` (the Nth picture of the buffer's panel, from 1, is inserted or removed);
+//! with a piece selected `border=none|solid|dashed|dotted` and `opacity=N` are its, `shadow=on|off` too, and
+//! `corner=nw|ne|se|sw,X,Y` drags one of its corners there and `edge=n|e|s|w,X,Y` one of its sides; `cropmode` is the strip's "Crop" button, in which both crop and `drag=` slides,
 //! `side=above|on|below`, `place=left|centre|right`, `turn=on|off` (the strip at the selected line's text, whose `font=` and
 //! `text_size=` are the ones below), `text_card` (its button of font and size),
 //! `halign=left|centre|right`, `valign=top|middle|bottom`, `text_size=s|m|l|xl`, `font=normal|hand|code|serif` (the rectangle's
@@ -34,7 +37,7 @@ use crate::annot::text_layout::{Align, TextFont};
 use crate::annot::input::{Command, Move};
 use crate::annot::line::{Choice, Dash, End, LabelChoice, Place, Route, Side};
 use crate::annot::markup::{Button, LineKind, Mark};
-use crate::annot::model::{CensorMode, Color, Layer, Tool};
+use crate::annot::model::{CensorMode, Color, Handle, Layer, PieceChoice, Tool};
 use crate::annot::shapes::{Entry, entry_named};
 use crate::rect::Rect;
 
@@ -91,6 +94,14 @@ pub enum Step {
     State,
     /// The selected text's width grip is dragged to this screen x.
     Width(i32),
+    Piece(PieceChoice),
+    /// The strip's "Crop" button.
+    CropPiece,
+    /// A corner of the selected piece is dragged here.
+    Corner(Handle, (i32, i32)),
+    /// The Nth picture of the buffer, from 1.
+    Insert(usize),
+    Unkeep(usize),
 }
 
 fn move_named(n: &str) -> Option<Move> {
@@ -321,9 +332,38 @@ pub fn parse(text: &str) -> Vec<Step> {
                 ("shape", _) => entry_named(arg.trim()).map(Step::Shape),
                 ("tip", [x, y]) => Some(Step::Tip((*x, *y))),
                 ("double", [x, y]) => Some(Step::Double((*x, *y))),
+                ("border", _) if arg.trim() == "none" => Some(Step::Piece(PieceChoice::Border(None))),
                 ("border" | "corners" | "pattern" | "paint" | "ground" | "opacity" | "halign" | "valign" | "text_size" | "font", _) => box_choice_named(name, arg.trim()).map(Step::Box),
                 ("layer", _) => layer_named(arg.trim()).map(Step::Layer),
                 ("angle", [d]) => Some(Step::Angle(*d)),
+                ("cropmode", _) => Some(Step::CropPiece),
+                ("keep", _) => Some(Step::Command(Command::SaveToBuffer)),
+                ("buffer", _) => Some(Step::Command(Command::Buffer)),
+                ("insert", [n]) => usize::try_from(*n).ok().map(Step::Insert),
+                ("unkeep", [n]) => usize::try_from(*n).ok().map(Step::Unkeep),
+                ("shadow", _) => match arg.trim() {
+                    "on" => Some(Step::Piece(PieceChoice::Shadow(true))),
+                    "off" => Some(Step::Piece(PieceChoice::Shadow(false))),
+                    _ => None,
+                },
+                ("corner" | "edge", _) => {
+                    let (which, at) = arg.split_once(',')?;
+                    let h = match which.trim() {
+                        "nw" => Handle::NW,
+                        "ne" => Handle::NE,
+                        "se" => Handle::SE,
+                        "sw" => Handle::SW,
+                        "n" => Handle::N,
+                        "e" => Handle::E,
+                        "s" => Handle::S,
+                        "w" => Handle::W,
+                        _ => return None,
+                    };
+                    match nums(at).as_slice() {
+                        [x, y] => Some(Step::Corner(h, (*x, *y))),
+                        _ => None,
+                    }
+                }
                 ("width", [x]) => Some(Step::Width(*x)),
                 _ => None,
             }
@@ -356,6 +396,24 @@ pub fn run(cx: &mut gpui_kit::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_piece_and_buffer_steps_are_read() {
+        assert_eq!(
+            parse("keep;cropmode;buffer;insert=2;unkeep=1;shadow=on;border=none;corner=se,4,5;corner=up,1,2;edge=w,6,7"),
+            vec![
+                Step::Command(Command::SaveToBuffer),
+                Step::CropPiece,
+                Step::Command(Command::Buffer),
+                Step::Insert(2),
+                Step::Unkeep(1),
+                Step::Piece(PieceChoice::Shadow(true)),
+                Step::Piece(PieceChoice::Border(None)),
+                Step::Corner(Handle::SE, (4, 5)),
+                Step::Corner(Handle::W, (6, 7)),
+            ]
+        );
+    }
 
     #[test]
     fn the_shape_steps_are_read() {

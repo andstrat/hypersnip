@@ -8,11 +8,11 @@
 //! scale of the monitor the snip began on, and the three sizes of the tool bar are multiples of it, so a stroke looks the same size on
 //! the screen it was drawn on and is exactly that many pixels in the file.
 
-use super::boxed::{BoxChoice, BoxLook, Boxed, CORNERS};
+use super::boxed::{BoxChoice, BoxLook, Boxed, CORNERS, OPACITY_MIN};
 use super::shapes::{self, Entry, Form};
 use super::edit::Editor;
 use super::input::Move;
-use super::line::{self, Choice, Head, Label, LabelChoice, LabelLook, Look, Place, Placed, Shape};
+use super::line::{self, Choice, Dash, Head, Label, LabelChoice, LabelLook, Look, Place, Placed, Shape};
 use super::markup::{self, Button};
 use super::text_layout::{self, Align, Layout, Setting, TextFont};
 use std::sync::Arc;
@@ -196,8 +196,10 @@ pub enum Kind {
     Number { at: PtF, n: u32, arrow: Option<PtF>, label: String, md: bool, layout: Arc<Layout> },
     Censor { r: FRect, mode: CensorMode },
     Spotlight(FRect),
-    /// A piece of the picture, pasted or moved; `at` is its top-left in whole pixels.
-    Piece { at: PtF, bitmap: Arc<Bitmap> },
+    /// A piece of the picture, pasted or moved; `at` is its top-left and `size` what it is shown at, in whole pixels. `scale` is that
+    /// size over the shown part's: kept, because whole pixels of a thin strip would not give it back. The bitmap is never resampled
+    /// here: every size is drawn from it.
+    Piece { at: PtF, size: (u32, u32), scale: f32, shown: Shown, bitmap: Arc<Bitmap>, look: PieceLook },
     /// What a cut leaves: the item's colour over the rectangle.
     Fill(FRect),
     /// The eraser's stroke, in the item's colour, `width` wide.
@@ -209,7 +211,117 @@ pub enum Kind {
     Recolour { at: PtF, bitmap: Arc<Bitmap> },
 }
 
+/// The part of its bitmap a piece shows, in bitmap pixels: the whole of it until a side is cropped. The bitmap is not cut, so
+/// that a side can be brought back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Shown {
+    pub fn whole(b: &Bitmap) -> Shown {
+        Shown { x: 0, y: 0, w: b.w, h: b.h }
+    }
+
+    /// The size it is shown at, in whole pixels.
+    pub fn at_scale(self, scale: f32) -> (u32, u32) {
+        let side = |n: u32| ((n as f32 * scale).round() as u32).max(1);
+        (side(self.w), side(self.h))
+    }
+}
+
+/// How a piece is formatted. Its border's colour and width are the item's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PieceLook {
+    pub border: Option<Dash>,
+    /// The drop shadow's scale ([`Doc::unit`] when it was turned on); `None`: no shadow.
+    pub shadow: Option<f32>,
+    /// Of picture, border and shadow together, in percent, [`OPACITY_MIN`] to 100.
+    pub opacity: u8,
+}
+
+impl Default for PieceLook {
+    fn default() -> PieceLook {
+        PieceLook { border: None, shadow: None, opacity: 100 }
+    }
+}
+
+/// One choice of the strip at a piece.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceChoice {
+    Border(Option<Dash>),
+    Shadow(bool),
+    Opacity(u8),
+}
+
+impl PieceLook {
+    pub fn with(self, choice: PieceChoice, unit: f32) -> PieceLook {
+        match choice {
+            PieceChoice::Border(border) => PieceLook { border, ..self },
+            // (one that is on keeps the scale it has)
+            PieceChoice::Shadow(on) => PieceLook { shadow: on.then(|| self.shadow.unwrap_or(unit)), ..self },
+            PieceChoice::Opacity(o) => PieceLook { opacity: o.clamp(OPACITY_MIN, 100), ..self },
+        }
+    }
+
+    /// Whether the choice is the one made, for the mark in the strip.
+    pub fn has(self, choice: PieceChoice) -> bool {
+        self.with(choice, 1.0) == self
+    }
+}
+
+/// A piece's shorter side is not resized below this (logical px): its corners could not be told apart.
+const MIN_PIECE: f32 = 16.0;
+
+/// A crop handle as it is drawn and grabbed, in logical px around its point: half its thickness, the length of a corner
+/// bracket's arms, half the length of a side's bar. [`CROP_REACH`]: how far beside it a press still takes it.
+const CROP_T: f32 = 2.5;
+const CROP_ARM: f32 = 13.0;
+const CROP_BAR: f32 = 8.0;
+pub const CROP_REACH: f32 = 5.0;
+
+/// The rectangles a crop handle is made of: a bracket's two arms pointing into the piece, or a side's one bar.
+pub fn crop_mark(h: Handle) -> Vec<FRect> {
+    let rect = |l: f32, t: f32, r: f32, b: f32| FRect { l, t, r, b };
+    let (dx, dy) = match h {
+        Handle::N | Handle::S => return vec![rect(-CROP_BAR, -CROP_T, CROP_BAR, CROP_T)],
+        Handle::E | Handle::W => return vec![rect(-CROP_T, -CROP_BAR, CROP_T, CROP_BAR)],
+        Handle::NW => (1.0, 1.0),
+        Handle::NE => (-1.0, 1.0),
+        Handle::SE => (-1.0, -1.0),
+        Handle::SW => (1.0, -1.0),
+    };
+    let span = |way: f32, to: f32| if way > 0.0 { (-CROP_T, to) } else { (-to, CROP_T) };
+    let arm = |(l, r): (f32, f32), (t, b): (f32, f32)| rect(l, t, r, b);
+    vec![arm(span(dx, CROP_ARM), span(dy, CROP_T)), arm(span(dx, CROP_T), span(dy, CROP_ARM))]
+}
+
+/// A drop shadow, in units of [`PieceLook::shadow`]: how far it falls right and down, and how soft its edge is on each side.
+pub const SHADOW_OFF: f32 = 4.0;
+pub const SHADOW_BLUR: f32 = 6.0;
+
+/// What [`Doc::clip`] keeps besides the pixels. `color` and `width` are the border's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Copied {
+    /// Where it was taken from, or last pasted.
+    pub at: PtF,
+    pub size: (u32, u32),
+    pub scale: f32,
+    pub shown: Shown,
+    pub look: PieceLook,
+    pub color: Color,
+    pub width: f32,
+}
+
 impl Kind {
+    /// A piece at its own size, unformatted.
+    pub fn piece(at: PtF, bitmap: Arc<Bitmap>) -> Kind {
+        Kind::Piece { at, size: (bitmap.w, bitmap.h), scale: 1.0, shown: Shown::whole(&bitmap), bitmap, look: PieceLook::default() }
+    }
+
     /// An arrow as the tool starts out; [`Doc::new_item`] gives it the document's choices.
     pub fn arrow(a: PtF, b: PtF) -> Kind {
         Kind::Arrow(Shape::new(a, b, Look::of(Tool::Arrow)))
@@ -244,6 +356,16 @@ impl Kind {
     /// A numbered marker without a label.
     pub fn number(at: PtF, n: u32, arrow: Option<PtF>) -> Kind {
         Kind::Number { at, n, arrow, label: String::new(), md: false, layout: Arc::default() }
+    }
+
+    /// A piece as it was taken: its bitmap, whole, at its own size, unformatted.
+    pub fn untouched(&self) -> bool {
+        matches!(self, Kind::Piece { size, shown, bitmap, look, .. } if *size == (bitmap.w, bitmap.h) && *shown == Shown::whole(bitmap) && *look == PieceLook::default())
+    }
+
+    /// A piece with a border: the only kind of piece a colour or a size says something about.
+    pub fn bordered(&self) -> bool {
+        matches!(self, Kind::Piece { look, .. } if look.border.is_some())
     }
 
     /// What hides or replaces a part of the picture. A magnifying glass reads the picture with all of these applied, the later ones
@@ -757,7 +879,15 @@ impl Item {
                 if *bg { r.inflate(self.width * BACKGROUND_PAD) } else { r }
             }
             Kind::Pencil(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
-            Kind::Piece { at, bitmap } | Kind::Recolour { at, bitmap } => FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 },
+            Kind::Piece { at, size, look, .. } => {
+                let picture = FRect { l: at.0, t: at.1, r: at.0 + size.0 as f32, b: at.1 + size.1 as f32 };
+                let framed = if look.border.is_some() { picture.inflate(self.width) } else { picture };
+                match look.shadow {
+                    Some(u) => framed.union(&framed.translate((SHADOW_OFF * u, SHADOW_OFF * u)).inflate(SHADOW_BLUR * u)),
+                    None => framed,
+                }
+            }
+            Kind::Recolour { at, bitmap } => FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 },
             Kind::Fill(r) => *r,
             Kind::Lens { at } => FRect::from_pts(*at, *at).inflate(self.width),
             Kind::Number { at, arrow, label, layout, .. } => {
@@ -773,6 +903,15 @@ impl Item {
         r.inflate(pad)
     }
 
+    /// A piece's picture, without its border and shadow: what is picked, resized, kept inside the snip and saved. Of anything else:
+    /// [`Item::bounds`].
+    pub fn picture_rect(&self) -> FRect {
+        match &self.kind {
+            Kind::Piece { at, size, .. } => FRect { l: at.0, t: at.1, r: at.0 + size.0 as f32, b: at.1 + size.1 as f32 },
+            _ => self.bounds(),
+        }
+    }
+
     /// Whether `p` is on the item, within `tol` px.
     pub fn hit(&self, p: PtF, tol: f32) -> bool {
         let half = self.width / 2.0;
@@ -782,7 +921,8 @@ impl Item {
             // (a filled one is picked by its inside too, one with text by its text)
             Kind::Boxed(b) => b.on_border(p, half + tol) || (b.filled() && b.contains(p)) || b.text_box(self.width).is_some_and(|t| t.contains(b.to_local(p))),
             Kind::Text { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => self.bounds().inflate(tol).contains(p),
-            Kind::Piece { .. } | Kind::Fill(_) => self.bounds().contains(p),
+            Kind::Piece { .. } => self.picture_rect().contains(p),
+            Kind::Fill(_) => self.bounds().contains(p),
             // (part of the picture: never picked up)
             Kind::Recolour { .. } => false,
             Kind::Erase(v) => polyline_hit(v, p, half),
@@ -815,7 +955,7 @@ impl Item {
             Kind::Censor { r, mode } => Kind::Censor { r: r.translate(d), mode: *mode },
             Kind::Spotlight(r) => Kind::Spotlight(r.translate(d)),
             // (whole pixels: a piece is pixels)
-            Kind::Piece { at, bitmap } => Kind::Piece { at: ((at.0 + d.0).round(), (at.1 + d.1).round()), bitmap: bitmap.clone() },
+            Kind::Piece { at, size, scale, shown, bitmap, look } => Kind::Piece { at: ((at.0 + d.0).round(), (at.1 + d.1).round()), size: *size, scale: *scale, shown: *shown, bitmap: bitmap.clone(), look: *look },
             Kind::Fill(r) => Kind::Fill(r.translate(d)),
             Kind::Erase(v) => Kind::Erase(v.iter().map(|p| mv(*p)).collect()),
             Kind::Lens { at } => Kind::Lens { at: mv(*at) },
@@ -849,6 +989,13 @@ impl Item {
                 out
             }
             Kind::Spotlight(r) | Kind::Censor { r, .. } => handle_points(*r).into_iter().map(|(h, p)| (Grip::Edge(h), p)).collect(),
+            // (all eight, for crop mode; [`Doc::grips_of`] leaves the sides out otherwise)
+            Kind::Piece { .. } => {
+                // (corners first: where a small piece has a corner and a side within reach, the corner is taken)
+                let (mut corners, sides): (Vec<_>, Vec<_>) = handle_points(self.picture_rect()).into_iter().partition(|(h, _)| matches!(h, Handle::NW | Handle::NE | Handle::SE | Handle::SW));
+                corners.extend(sides);
+                corners.into_iter().map(|(h, p)| (Grip::Edge(h), p)).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -1264,8 +1411,12 @@ pub struct Doc {
     typing: Option<Typing>,
     /// The rectangle chosen with the area tool.
     pub area: Option<FRect>,
-    /// The piece last copied or cut, and where it was taken from (or last pasted). Not part of the history.
-    pub clip: Option<(Arc<Bitmap>, PtF)>,
+    /// The piece last copied or cut. Not part of the history.
+    pub clip: Option<(Arc<Bitmap>, Copied)>,
+    /// What the pieces inserted or lifted from now on look like.
+    pub piece_look: PieceLook,
+    /// The piece in crop mode. Not part of the history; ask [`Doc::cropping`], which knows whether it still counts.
+    pub crop: Option<u32>,
     /// How far the view is zoomed in (1: not at all): a click's reach is as many times smaller in the picture.
     pub zoom: f32,
     /// The item being moved by the arrow keys and the history's length then: further presses are the same step.
@@ -1305,6 +1456,8 @@ impl Doc {
             typings: 0,
             area: None,
             clip: None,
+            piece_look: PieceLook::default(),
+            crop: None,
             zoom: 1.0,
             nudged: None,
             erase_color: Color(255, 255, 255),
@@ -1489,6 +1642,10 @@ impl Doc {
         let reachable = |p: PtF| sel.contains(p) && (self.zoom > 1.0 || self.sel_handle_at(p).is_none());
         let inside = |(g, p): (Grip, PtF)| if matches!(g, Grip::NewBend(_) | Grip::Tip) && !reachable(p) { (g, (p.0.clamp(s.l, s.r), p.1.clamp(s.t, s.b))) } else { (g, p) };
         let mut out: Vec<(Grip, PtF)> = it.grips(unit).into_iter().map(inside).collect();
+        // (outside crop mode a piece is resized by its corners; the sides are the crop's)
+        if matches!(it.kind, Kind::Piece { .. }) && self.cropping() != Some(it.id) {
+            out.retain(|(g, _)| !matches!(g, Grip::Edge(Handle::N | Handle::E | Handle::S | Handle::W)));
+        }
         // (a line's text wins over what bends it in the middle of a part)
         if let Kind::Arrow(s) | Kind::Line(s) = &it.kind
             && s.label.has_text()
@@ -1628,7 +1785,15 @@ impl Doc {
             }
             _ => {}
         }
-        let mut item = Item { id, kind, color, width: self.new_width() };
+        let width = match &mut kind {
+            // (a piece's width is its border's: as wide as a rectangle's, whatever tool is on)
+            Kind::Piece { look, .. } => {
+                *look = self.piece_look;
+                STROKES[self.size.min(2)] * self.unit
+            }
+            _ => self.new_width(),
+        };
+        let mut item = Item { id, kind, color, width };
         item.relayout(false);
         item
     }
@@ -1678,12 +1843,18 @@ impl Doc {
 
     // ---- pieces of the picture
 
-    /// The selected item, when it is a piece: where it is and its pixels.
-    pub fn selected_piece(&self) -> Option<(Arc<Bitmap>, PtF)> {
-        match &self.item(self.selected?)?.kind {
-            Kind::Piece { at, bitmap } => Some((bitmap.clone(), *at)),
+    /// The selected item, when it is a piece: its pixels and what is kept with them.
+    pub fn selected_piece(&self) -> Option<(Arc<Bitmap>, Copied)> {
+        let it = self.item(self.selected?)?;
+        match &it.kind {
+            Kind::Piece { at, size, scale, shown, bitmap, look } => Some((bitmap.clone(), Copied { at: *at, size: *size, scale: *scale, shown: *shown, look: *look, color: it.color, width: it.width })),
             _ => None,
         }
+    }
+
+    /// What is kept of an area copied from `at`: the pieces' look of now.
+    pub fn copied_area(&self, at: PtF, bitmap: &Bitmap) -> Copied {
+        Copied { at, size: (bitmap.w, bitmap.h), scale: 1.0, shown: Shown::whole(bitmap), look: self.piece_look, color: self.color, width: STROKES[self.size.min(2)] * self.unit }
     }
 
     /// How far `item` may move of the wanted `d`: a piece stays inside the snip (one larger than the snip moves freely).
@@ -1691,9 +1862,107 @@ impl Doc {
         if !matches!(item.kind, Kind::Piece { .. }) {
             return d;
         }
-        let (b, sel) = (item.bounds(), self.sel_f());
+        let (b, sel) = (item.picture_rect(), self.sel_f());
         let keep = |v: f32, lo: f32, hi: f32| if lo <= hi { v.clamp(lo, hi) } else { v };
         (keep(d.0, sel.l - b.l, sel.r - b.r), keep(d.1, sel.t - b.t, sel.b - b.b))
+    }
+
+    /// The piece `item` with the corner `h` dragged from `from` to `p`: its shape kept and the opposite corner fixed. It goes by how
+    /// far the pointer has come, so that nothing jumps at the first movement. Not smaller than can be grabbed, not beyond the snip.
+    pub fn resized_piece(&self, item: &Item, h: Handle, from: PtF, p: PtF) -> Item {
+        let mut out = item.clone();
+        let Kind::Piece { at, size, scale, shown, .. } = &mut out.kind else { return out };
+        let r = item.picture_rect();
+        let (left, top) = (matches!(h, Handle::NW | Handle::SW), matches!(h, Handle::NW | Handle::NE));
+        let anchor = (if left { r.r } else { r.l }, if top { r.b } else { r.t });
+        let (wide, high) = (r.width() + if left { from.0 - p.0 } else { p.0 - from.0 }, r.height() + if top { from.1 - p.1 } else { p.1 - from.1 });
+        // one scale for both sides, from the shown pixels: sizes do not drift, and its own size is its own pixels again
+        let (bw, bh) = (shown.w as f32, shown.h as f32);
+        let sel = self.sel_f();
+        let room = (if left { anchor.0 - sel.l } else { sel.r - anchor.0 }, if top { anchor.1 - sel.t } else { sel.b - anchor.1 });
+        let most = (room.0 / bw).min(room.1 / bh).max(0.0);
+        // (one that is smaller than the minimum already may stay that small)
+        let least = (MIN_PIECE * self.reach_unit() / bw.min(bh)).min(r.width() / bw).min(1.0).min(most);
+        *scale = (wide / bw).max(high / bh).clamp(least, most);
+        *size = shown.at_scale(*scale);
+        *at = (if left { anchor.0 - size.0 as f32 } else { anchor.0 }, if top { anchor.1 - size.1 as f32 } else { anchor.1 });
+        out
+    }
+
+    /// The piece `item` with the crop handle `h` dragged from `from` to `p`: a side moves its edge, a corner both of its edges,
+    /// over a picture that stays where it is at the size it has. Inward hides, outward brings back, up to the whole bitmap and not
+    /// beyond the snip.
+    pub fn cropped_piece(&self, item: &Item, h: Handle, from: PtF, p: PtF) -> Item {
+        let edges: &[Handle] = match h {
+            Handle::NW => &[Handle::N, Handle::W],
+            Handle::NE => &[Handle::N, Handle::E],
+            Handle::SE => &[Handle::S, Handle::E],
+            Handle::SW => &[Handle::S, Handle::W],
+            Handle::N => &[Handle::N],
+            Handle::E => &[Handle::E],
+            Handle::S => &[Handle::S],
+            Handle::W => &[Handle::W],
+        };
+        edges.iter().fold(item.clone(), |item, edge| self.cropped_edge(&item, *edge, from, p))
+    }
+
+    /// The piece `item` with the picture under its frame slid by the drag from `from` to `p`, up to the picture's edges.
+    pub fn slid_piece(&self, item: &Item, from: PtF, p: PtF) -> Item {
+        let mut out = item.clone();
+        let Kind::Piece { scale, shown, bitmap, .. } = &mut out.kind else { return out };
+        // (the picture follows the pointer, so the frame's place on it goes the other way)
+        let slid = |start: u32, len: u32, whole: u32, by: f32| (start as f32 - by / *scale).round().clamp(0.0, (whole - len) as f32) as u32;
+        (shown.x, shown.y) = (slid(shown.x, shown.w, bitmap.w, p.0 - from.0), slid(shown.y, shown.h, bitmap.h, p.1 - from.1));
+        out
+    }
+
+    /// The selected piece, when it is in crop mode.
+    pub fn cropping(&self) -> Option<u32> {
+        let id = self.crop.filter(|id| self.selected == Some(*id))?;
+        matches!(self.item(id)?.kind, Kind::Piece { .. }).then_some(id)
+    }
+
+    /// Crop mode on or off for the selected piece.
+    pub fn toggle_crop(&mut self) {
+        self.crop = if self.cropping().is_some() { None } else { self.piece_shown().map(|(id, _)| id) };
+    }
+
+    fn cropped_edge(&self, item: &Item, h: Handle, from: PtF, p: PtF) -> Item {
+        let mut out = item.clone();
+        let Kind::Piece { at, size, scale, shown, bitmap, .. } = &mut out.kind else { return out };
+        let scale = *scale;
+        let (r, sel) = (item.picture_rect(), self.sel_f());
+        let across = matches!(h, Handle::E | Handle::W);
+        // how far the edge is dragged outward, and how far the snip lets the piece reach from its opposite edge
+        let (pull, room) = match h {
+            Handle::W => (from.0 - p.0, r.r - sel.l),
+            Handle::E => (p.0 - from.0, sel.r - r.l),
+            Handle::N => (from.1 - p.1, r.b - sel.t),
+            _ => (p.1 - from.1, sel.b - r.t),
+        };
+        let (start, len, whole) = if across { (shown.x, shown.w, bitmap.w) } else { (shown.y, shown.h, bitmap.h) };
+        let near = matches!(h, Handle::W | Handle::N);
+        let hidden = if near { start } else { whole - start - len };
+        let most = (len + hidden).min(((room / scale).floor() as u32).max(len));
+        // (one that is smaller than the minimum already may stay that small)
+        let least = ((MIN_PIECE * self.reach_unit() / scale).ceil() as u32).clamp(1, len);
+        let now = ((len as f32 + pull / scale).round().max(0.0) as u32).clamp(least, most);
+        if now == len {
+            return out;
+        }
+        let start = if near { start + len - now } else { start };
+        if across {
+            (shown.x, shown.w) = (start, now);
+        } else {
+            (shown.y, shown.h) = (start, now);
+        }
+        *size = shown.at_scale(scale);
+        if near && across {
+            at.0 = r.r - size.0 as f32;
+        } else if near {
+            at.1 = r.b - size.1 as f32;
+        }
+        out
     }
 
     /// A press begins something new: the next arrow key is its own step.
@@ -1762,27 +2031,97 @@ impl Doc {
     /// The area becomes a piece that can be dragged, with `fill` left behind: one step. Returns the piece's id.
     pub fn lift(&mut self, bitmap: Arc<Bitmap>, r: FRect, fill: Color) -> u32 {
         self.clear_area(r, fill);
-        let id = self.push_item(Kind::Piece { at: (r.l, r.t), bitmap }, self.color);
+        let id = self.push_item(Kind::piece((r.l, r.t), bitmap), self.color);
         self.selected = Some(id);
         id
     }
 
     /// The copied piece is put on top, a little aside of where it came from, selected and with the select tool so it can be dragged.
     pub fn paste(&mut self) -> bool {
-        let Some((bitmap, from)) = self.clip.clone() else { return false };
+        let Some((bitmap, copied)) = self.clip.clone() else { return false };
         self.finish_edit();
         let off = (16.0 * self.unit).round();
         let sel = self.sel_f();
         // (inside the snip; a piece larger than the snip keeps to its left and top)
-        let x = (from.0 + off).min(sel.r - bitmap.w as f32).max(sel.l);
-        let y = (from.1 + off).min(sel.b - bitmap.h as f32).max(sel.t);
+        let x = (copied.at.0 + off).min(sel.r - copied.size.0 as f32).max(sel.l);
+        let y = (copied.at.1 + off).min(sel.b - copied.size.1 as f32).max(sel.t);
         self.push_undo();
-        let id = self.push_item(Kind::Piece { at: (x, y), bitmap: bitmap.clone() }, self.color);
-        self.clip = Some((bitmap, (x, y)));
+        let id = self.push_item(Kind::Piece { at: (x, y), size: copied.size, scale: copied.scale, shown: copied.shown, bitmap: bitmap.clone(), look: copied.look }, copied.color);
+        // (the copy's own formatting, not what new pieces get)
+        if let Some(it) = self.item_mut(id) {
+            it.width = copied.width;
+            if let Kind::Piece { look, .. } = &mut it.kind {
+                *look = copied.look;
+            }
+        }
+        self.clip = Some((bitmap, Copied { at: (x, y), ..copied }));
         self.area = None;
         self.tool = Tool::Select;
         self.selected = Some(id);
         true
+    }
+
+    /// The look of the selected piece, `None` when none is: what the strip at it shows.
+    pub fn piece_shown(&self) -> Option<(u32, PieceLook)> {
+        let it = self.item(self.selected?)?;
+        match &it.kind {
+            Kind::Piece { look, .. } => Some((it.id, *look)),
+            _ => None,
+        }
+    }
+
+    /// A choice in the strip: for the selected piece, and for the pieces inserted or lifted from now on.
+    pub fn choose_piece(&mut self, choice: PieceChoice) {
+        let Some((id, now)) = self.piece_shown() else { return };
+        self.piece_look = self.piece_look.with(choice, self.unit);
+        let then = now.with(choice, self.unit);
+        if then == now {
+            return;
+        }
+        self.step_for(id);
+        let (color, width) = (self.color, STROKES[self.size.min(2)] * self.unit);
+        if let Some(i) = self.item_mut(id) {
+            if let Kind::Piece { look, .. } = &mut i.kind {
+                *look = then;
+            }
+            // (a new border takes the colour and size the bar shows: choosing them left the borderless piece alone)
+            if now.border.is_none() && then.border.is_some() {
+                (i.color, i.width) = (color, width);
+            }
+        }
+    }
+
+    /// A picture from outside the snip is put on it around `middle`, selected and with the select tool, as one step. It keeps its
+    /// size where that leaves a tenth of the snip free on every side, else it is shrunk into that room.
+    pub fn insert(&mut self, bitmap: Arc<Bitmap>, middle: PtF) {
+        self.finish_edit();
+        let sel = self.sel_f();
+        let (bw, bh) = (bitmap.w as f32, bitmap.h as f32);
+        let scale = (sel.width() * 0.8 / bw).min(sel.height() * 0.8 / bh).min(1.0);
+        let size = (((bw * scale).round() as u32).max(1), ((bh * scale).round() as u32).max(1));
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let inside = |x: f32, y: f32| ((x.round().min(sel.r - w)).max(sel.l), (y.round().min(sel.b - h)).max(sel.t));
+        let mut at = inside(middle.0 - w / 2.0, middle.1 - h / 2.0);
+        // (beside one that lies at the very same place: down and right, or back up where the snip ends)
+        let taken = |at: PtF, items: &[Item]| items.iter().any(|i| matches!(i.kind, Kind::Piece { at: p, .. } if p == at));
+        let mut step = (16.0 * self.unit).round();
+        // (twice over the items: turning back at the snip's end passes the places already tried)
+        for _ in 0..2 * self.items.len() + 2 {
+            if !taken(at, &self.items) {
+                break;
+            }
+            let next = inside(at.0 + step, at.1 + step);
+            if next == at {
+                step = -step;
+            }
+            at = inside(at.0 + step, at.1 + step);
+        }
+        self.push_undo();
+        let shown = Shown::whole(&bitmap);
+        let id = self.push_item(Kind::Piece { at, size, scale, shown, bitmap, look: self.piece_look }, self.color);
+        self.area = None;
+        self.tool = Tool::Select;
+        self.selected = Some(id);
     }
 
     /// Escape: finishes typing, else deselects. True when it did something (false: the snip itself is cancelled).
@@ -1794,6 +2133,10 @@ impl Doc {
         if self.draft.take().is_some() || self.fill_draft.take().is_some() || self.area.take().is_some() {
             return true;
         }
+        if self.cropping().is_some() {
+            self.crop = None;
+            return true;
+        }
         self.selected.take().is_some()
     }
 
@@ -1801,7 +2144,7 @@ impl Doc {
     pub fn set_color(&mut self, c: Color) {
         self.color = c;
         if let Some(id) = self.selected
-            && self.item(id).is_some_and(|i| i.color != c && (!i.kind.covers() || matches!(i.kind, Kind::Lens { .. })))
+            && self.item(id).is_some_and(|i| i.color != c && (!i.kind.covers() || matches!(i.kind, Kind::Lens { .. }) || i.kind.bordered()))
         {
             self.step_for(id);
             if let Some(i) = self.item_mut(id) {
@@ -1815,7 +2158,7 @@ impl Doc {
     pub fn set_size(&mut self, ix: usize) {
         self.size = ix.min(2);
         let Some(id) = self.selected else { return };
-        let Some(tool) = self.item(id).filter(|i| !matches!(i.kind, Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. })).map(|i| tool_of(&i.kind)) else { return };
+        let Some(tool) = self.item(id).filter(|i| i.kind.bordered() || !matches!(i.kind, Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. })).map(|i| tool_of(&i.kind)) else { return };
         let saved = self.tool;
         self.tool = tool;
         let w = self.new_width();
@@ -2342,7 +2685,7 @@ mod tests {
         d.tool = Tool::Censor;
         let censor = d.new_item(Kind::Censor { r: FRect { l: 10.0, t: 10.0, r: 30.0, b: 30.0 }, mode: CensorMode::Solid });
         let censor = d.add(censor);
-        let piece = d.new_item(Kind::Piece { at: (60.0, 60.0), bitmap: Bitmap::new(10, 10, vec![255; 400]) });
+        let piece = d.new_item(Kind::piece((60.0, 60.0), Bitmap::new(10, 10, vec![255; 400])));
         let piece = d.add(piece);
         assert_eq!(d.top_hit((65.0, 65.0)), Some(piece));
         d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
@@ -2381,7 +2724,7 @@ mod tests {
 
     #[test]
     fn a_redone_fill_lets_go_of_a_piece_it_covers_and_keeps_hold_of_a_glass() {
-        for (kind, held) in [(Kind::Piece { at: (60.0, 60.0), bitmap: Bitmap::new(10, 10, vec![255; 400]) }, false), (Kind::Lens { at: (60.0, 60.0) }, true)] {
+        for (kind, held) in [(Kind::piece((60.0, 60.0), Bitmap::new(10, 10, vec![255; 400])), false), (Kind::Lens { at: (60.0, 60.0) }, true)] {
             let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
             let under = d.new_item(kind);
             let under = d.add(under);
@@ -2444,7 +2787,7 @@ mod tests {
 
     #[test]
     fn a_censor_under_a_later_piece_or_stroke_is_not_picked_up_through_a_spotlight() {
-        for cover in [Kind::Piece { at: (30.0, 30.0), bitmap: Bitmap::new(20, 20, vec![255; 1600]) }, Kind::Erase(vec![(40.0, 40.0)])] {
+        for cover in [Kind::piece((30.0, 30.0), Bitmap::new(20, 20, vec![255; 1600])), Kind::Erase(vec![(40.0, 40.0)])] {
             let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
             for kind in [Kind::Spotlight(FRect { l: 10.0, t: 10.0, r: 90.0, b: 90.0 }), Kind::Censor { r: FRect { l: 30.0, t: 30.0, r: 50.0, b: 50.0 }, mode: CensorMode::Solid }, cover] {
                 let it = d.new_item(kind);
@@ -3221,7 +3564,7 @@ mod tests {
     fn a_rectangle_never_crosses_what_changed_the_picture_where_it_lies() {
         let across = Some(Kind::arrow((50.0, 150.0), (350.0, 150.0)));
         let over = FRect { l: 150.0, t: 80.0, r: 200.0, b: 220.0 };
-        let piece = || Kind::Piece { at: (150.0, 120.0), bitmap: Bitmap::new(20, 20, vec![0; 1600]) };
+        let piece = || Kind::piece((150.0, 120.0), Bitmap::new(20, 20, vec![0; 1600]));
         for cover in [piece(), Kind::Fill(over), Kind::Erase(vec![(100.0, 90.0), (100.0, 220.0)]), Kind::Lens { at: (300.0, 150.0) }] {
             // later than the rectangle: it cannot come to the front of it
             let (mut d, ids) = stacked(&[None, Some(cover.clone()), across.clone()]);

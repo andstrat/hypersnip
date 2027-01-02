@@ -27,6 +27,9 @@ pub enum Command {
     Cut,
     /// Ctrl+V: the piece last copied or cut.
     Paste,
+    /// K: the buffer's panel, open or closed. Shift+K: a picture goes into the buffer.
+    Buffer,
+    SaveToBuffer,
     /// The arrow keys: move the chosen area or item by this many pixels.
     Nudge(i32, i32),
     /// Ctrl+Plus / Ctrl+Minus: a step closer (1) or further (-1); Ctrl+0 (0): not zoomed.
@@ -160,6 +163,8 @@ pub fn command(k: &KeyInput, typing: bool) -> Option<Command> {
         0x27 => Some(Command::Nudge(step, 0)),
         0x28 => Some(Command::Nudge(0, step)),
         VK_DELETE | VK_BACK => Some(Command::Delete),
+        0x4B if k.shift => Some(Command::SaveToBuffer),
+        0x4B => Some(Command::Buffer),
         _ => letter.and_then(Tool::of_letter).map(Command::Tool),
     }
 }
@@ -185,6 +190,14 @@ mod tests {
         }
         assert_eq!(command(&key(0x51), false), None, "Q is nothing");
         assert_eq!(command(&key(0x31), false), None);
+    }
+
+    #[test]
+    fn k_is_the_buffers_and_a_letter_in_a_text() {
+        assert_eq!(command(&key(0x4B), false), Some(Command::Buffer));
+        assert_eq!(command(&KeyInput { vk: 0x4B, shift: true, ..Default::default() }, false), Some(Command::SaveToBuffer));
+        let typed = KeyInput { vk: 0x4B, shift: true, text: "K".into(), ..Default::default() };
+        assert_eq!(command(&typed, true), Some(Command::Type("K".into())));
     }
 
     #[test]

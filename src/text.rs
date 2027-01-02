@@ -326,6 +326,54 @@ pub fn cut_tip() -> &'static str {
 pub fn copy_piece_tip() -> &'static str {
     t!("Copy the area (Ctrl+C)")
 }
+pub fn save_to_buffer_tip() -> &'static str {
+    t!("Save to buffer (Shift+K)")
+}
+pub fn buffer_tip() -> &'static str {
+    t!("Insert from buffer (K)")
+}
+pub fn buffer_title() -> &'static str {
+    t!("Buffer: click a picture to insert it")
+}
+pub fn buffer_empty() -> &'static str {
+    t!("The buffer is empty. Press Shift+K to keep the snip, a marked area or a piece.")
+}
+pub fn remove_from_buffer() -> &'static str {
+    t!("Remove from buffer")
+}
+pub fn crop_piece() -> &'static str {
+    t!("Crop the picture")
+}
+
+pub fn keep_in_buffer() -> &'static str {
+    t!("Keep in buffer")
+}
+pub fn buffer_error(e: crate::shot::ShelfError) -> &'static str {
+    use crate::shot::ShelfError;
+    match e {
+        ShelfError::Save => t!("The picture could not be saved"),
+        ShelfError::Read => t!("The picture could not be read"),
+        ShelfError::Remove => t!("The picture could not be removed"),
+    }
+}
+pub fn piece_choice(choice: crate::annot::model::PieceChoice) -> &'static str {
+    use crate::annot::line::Dash;
+    use crate::annot::model::PieceChoice;
+    match choice {
+        PieceChoice::Border(None) => t!("No border"),
+        PieceChoice::Border(Some(Dash::Solid)) => t!("Solid border"),
+        PieceChoice::Border(Some(Dash::Dashed)) => t!("Dashed border"),
+        PieceChoice::Border(Some(Dash::Dotted)) => t!("Dotted border"),
+        PieceChoice::Shadow(_) => t!("Drop shadow"),
+        PieceChoice::Opacity(_) => t!("Opacity"),
+    }
+}
+pub fn less_opaque() -> &'static str {
+    t!("Less opaque")
+}
+pub fn more_opaque() -> &'static str {
+    t!("More opaque")
+}
 pub fn paste_tip() -> &'static str {
     t!("Paste (Ctrl+V)")
 }

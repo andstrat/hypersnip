@@ -412,6 +412,11 @@ impl AnnotKeys {
         if !annot_wants(vk, m, typing) {
             return false;
         }
+        // (K acts once for a press: repeated, a held Shift+K would push every kept picture out of the buffer, and K would flicker
+        // its panel)
+        if !typing && vk == 0x4B && bit(&self.taken, vk) {
+            return true;
+        }
         set_bit(&mut self.taken, vk, true);
         let typed = if typing && !m.ctrl { text() } else { Typed::default() };
         let pending = self.dead.take();
@@ -868,6 +873,22 @@ mod tests {
         assert!(k.events.is_empty(), "and it picks no tool");
         assert!(k.on_key(false, 0x46, true, plain(), Typed::default));
         assert_eq!(k.events.len(), 1, "the next press is a key like any other");
+    }
+
+    #[test]
+    fn a_held_k_acts_once_and_a_held_letter_of_a_text_repeats() {
+        let mut k = AnnotKeys::new(|_| false);
+        for _ in 0..3 {
+            assert!(k.on_key(false, 0x4B, true, plain(), Typed::default), "every repeat is still ours");
+        }
+        assert_eq!(k.events.len(), 1);
+        assert!(k.on_key(false, 0x4B, false, plain(), Typed::default));
+        assert!(k.on_key(false, 0x4B, true, plain(), Typed::default));
+        assert_eq!(k.events.len(), 2, "the next press acts again");
+        for _ in 0..3 {
+            k.on_key(true, 0x4B, true, plain(), || typed("k"));
+        }
+        assert_eq!(k.events.len(), 5);
     }
 
     #[test]

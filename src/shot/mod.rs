@@ -76,7 +76,9 @@ use crate::win::monitors::MonitorInfo;
 use crate::annot::input::{self, Command};
 use crate::annot::model::{Color, Item, Tool};
 use annot_bar::{AnnotBarView, BarAction};
-use annotate::{Annot, Options};
+pub use annotate::ShelfError;
+use annotate::{Annot, Kept, Options};
+use pieces::ToKeep;
 use finish::{Output, Source};
 use notice::NoticeView;
 use ocr_view::OcrView;
@@ -759,8 +761,34 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
                 annot_pointer(Ptr::Up, to, false, 1, cx);
             }
         }
-        // (with a line's text selected, `font=` and `text_size=` are its)
+        Step::Piece(choice) => annot_do(BarAction::Piece(choice), cx),
+        Step::CropPiece => annot_do(BarAction::CropPiece, cx),
+        Step::Corner(which, at) => {
+            let grip = state.read(cx).annot.as_ref().and_then(|a| {
+                let it = a.doc.item(a.doc.selected?)?;
+                a.doc.grips_of(it).into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Edge(which)).map(|(_, p)| a.to_screen(p))
+            });
+            if let Some(from) = grip {
+                let to = (at.0 as f32, at.1 as f32);
+                annot_pointer(Ptr::Down, from, false, 1, cx);
+                annot_pointer(Ptr::Move, to, false, 1, cx);
+                annot_pointer(Ptr::Up, to, false, 1, cx);
+            }
+        }
+        Step::Insert(n) | Step::Unkeep(n) => {
+            let id = state.read(cx).annot.as_ref().and_then(|a| a.shelf.entries.get(n.checked_sub(1)?).map(|k| k.id));
+            if let Some(id) = id {
+                annot_do(if matches!(step, Step::Insert(_)) { BarAction::BufferInsert(id) } else { BarAction::BufferRemove(id) }, cx);
+            }
+        }
+        // (with a piece selected, `border=` and `opacity=` are its; with a line's text, `font=` and `text_size=` are that text's)
         Step::Box(choice) => {
+            let piece = state.read(cx).annot.as_ref().is_some_and(|a| a.doc.piece_shown().is_some());
+            match choice {
+                BoxChoice::Dash(d) if piece => return annot_do(BarAction::Piece(crate::annot::model::PieceChoice::Border(Some(d))), cx),
+                BoxChoice::Opacity(o) if piece => return annot_do(BarAction::Piece(crate::annot::model::PieceChoice::Opacity(o)), cx),
+                _ => {}
+            }
             let named = state.read(cx).annot.as_ref().is_some_and(|a| a.doc.label_shown().is_some());
             match choice {
                 BoxChoice::Font(f) if named => annot_do(BarAction::Label(LabelChoice::Font(f)), cx),
@@ -1083,7 +1111,7 @@ fn annot_after(cx: &mut App) {
         // (what they were open for is gone: one panel never turns into the other)
         let picking = a.panel == Some(Options::Shapes) && a.doc.tool == Tool::Shape && a.doc.selected.is_none();
         let labelled = a.panel == Some(Options::Text) && a.doc.label_shown().is_some() && a.doc.editing().is_none();
-        if a.panel != a.options_offered() && !picking && !labelled {
+        if a.panel != a.options_offered() && !picking && !labelled && a.panel != Some(Options::Buffer) {
             a.panel = None;
         }
         cx.notify();
@@ -1127,8 +1155,15 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
     match cmd {
         Command::Copy => return finish_annot(Finish::CopyOnly, cx),
         Command::Save => return finish_annot(Finish::Save, cx),
+        // (Enter leaves crop mode first)
+        Command::Default if state.update(cx, |s, cx| {
+            cx.notify();
+            s.annot.as_mut().is_some_and(Annot::leave_crop)
+        }) => return annot_after(cx),
         Command::Default => return finish_annot(Finish::Default, cx),
         Command::Zoom(steps) => return annot_zoom(f32::from(steps), None, cx),
+        Command::Buffer => return annot_do(BarAction::Buffer, cx),
+        Command::SaveToBuffer => return annot_do(BarAction::SaveToBuffer, cx),
         _ => {}
     }
     let mut cancel_it = false;
@@ -1202,7 +1237,7 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
                     a.nudge(&s.sources, (dx as f32, dy as f32));
                 }
             }
-            Command::Copy | Command::Save | Command::Default | Command::Zoom(_) => {}
+            Command::Copy | Command::Save | Command::Default | Command::Zoom(_) | Command::Buffer | Command::SaveToBuffer => {}
         }
         cx.notify();
     });
@@ -1229,6 +1264,141 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
         .detach();
     }
     annot_after(cx);
+}
+
+fn toggle_buffer(state: &Entity<State>, cx: &mut App) {
+    let opened = state.update(cx, |s, cx| {
+        let a = s.annot.as_mut()?;
+        let open = a.panel != Some(Options::Buffer);
+        a.panel = open.then_some(Options::Buffer);
+        a.shelf.error = None;
+        cx.notify();
+        Some(open)
+    });
+    if opened == Some(true) {
+        buffer_work(state, |_| Ok(None), cx);
+    }
+    annot_after(cx);
+}
+
+fn save_to_buffer(state: &Entity<State>, cx: &mut App) {
+    let taken = state.update(cx, |s, cx| {
+        let sources = s.sources.clone();
+        let a = s.annot.as_mut()?;
+        a.gesture.abort(&mut a.doc);
+        let pick = a.for_buffer(&sources);
+        a.panel = Some(Options::Buffer);
+        a.shelf.error = pick.is_none().then_some(ShelfError::Save);
+        cx.notify();
+        Some((pick?, sources))
+    });
+    annot_after(cx);
+    let Some((pick, sources)) = taken else { return };
+    let work = move |dir: &std::path::Path| {
+        let failed = |why: String| (ShelfError::Save, why);
+        let frame = match pick {
+            ToKeep::Cut(f) => f,
+            ToKeep::Whole { region, items, connect_steps } => finish::crop_annotated(&sources, region, &items, connect_steps).ok_or_else(|| failed("the snip could not be cut".into()))?,
+        };
+        crate::snip::buffer::save(dir, &frame).map(Some).map_err(|e| failed(e.to_string()))
+    };
+    buffer_work(state, work, cx);
+}
+
+/// One thing done to the buffer's folder at a time.
+static BUFFER: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// `work` on the buffer's folder, then the folder listed again for the panel, all on a thread of their own. `work` returns the id of
+/// a picture it saved. What comes back for a snip that has ended is dropped; the write itself is still waited for.
+fn buffer_work(state: &Entity<State>, work: impl FnOnce(&std::path::Path) -> Result<Option<u64>, (ShelfError, String)> + Send + 'static, cx: &mut App) {
+    work_begin();
+    let scale = state.read(cx).model.monitors().iter().fold(1.0f32, |s, m| s.max(m.scale));
+    let fit = ((plan::THUMB_W * scale).round() as u32, (plan::THUMB_H * scale).round() as u32);
+    let done = crate::blocking::run("hypersnip-buffer", move || {
+        let mut seq = BUFFER.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = crate::snip::buffer::dir();
+        let worked = match &dir {
+            Some(dir) => work(dir),
+            None => Err((ShelfError::Save, "there is no folder for it".into())),
+        };
+        let listed = dir.map(|dir| crate::snip::buffer::list(&dir, fit));
+        *seq += 1;
+        (*seq, worked, listed)
+    });
+    let state = state.downgrade();
+    cx.spawn(async move |cx| {
+        let done = done.await;
+        cx.update(|cx| {
+            let current = state.upgrade().filter(|state| cx.try_global::<Session>().is_some_and(|s| s.state == *state));
+            if let (Some((seq, worked, listed)), Some(state)) = (done, current) {
+                let (newest, mut error) = match worked {
+                    Ok(id) => (id, None),
+                    Err((kind, why)) => {
+                        log::warn!("snip: the buffer: {why}");
+                        (None, Some(kind))
+                    }
+                };
+                let entries = match listed {
+                    Some(Ok(v)) => Some(v.into_iter().filter_map(kept_of).collect()),
+                    Some(Err(e)) => {
+                        log::warn!("snip: the buffer could not be listed: {e}");
+                        error = error.or(Some(ShelfError::Read));
+                        None
+                    }
+                    None => None,
+                };
+                state.update(cx, |s, cx| {
+                    if let Some(a) = s.annot.as_mut() {
+                        if let Some(entries) = entries {
+                            a.restock(seq, entries);
+                        }
+                        a.shelf.newest = newest.or(a.shelf.newest);
+                        a.shelf.error = error.or(a.shelf.error);
+                    }
+                    cx.notify();
+                });
+                drop_retired(&state, cx);
+            }
+            work_end(cx);
+        });
+    })
+    .detach();
+}
+
+/// A listed picture with its thumbnail as the toolkit draws it.
+fn kept_of(e: crate::snip::buffer::Entry) -> Option<Kept> {
+    let size = (e.thumb.width, e.thumb.height);
+    let thumb = image::RgbaImage::from_raw(size.0, size.1, e.thumb.bgra)?;
+    Some(Kept { id: e.id, size: e.size, thumb: Arc::new(RenderImage::new(vec![image::Frame::new(thumb)])), thumb_size: size })
+}
+
+fn insert_from_buffer(state: &Entity<State>, id: u64, cx: &mut App) {
+    let read = crate::blocking::run("hypersnip-buffer-read", move || {
+        let dir = crate::snip::buffer::dir().ok_or_else(|| "there is no folder for it".to_string())?;
+        crate::snip::buffer::read(&dir, id).map_err(|e| e.to_string())
+    });
+    let state = state.downgrade();
+    cx.spawn(async move |cx| {
+        let read = read.await;
+        cx.update(|cx| {
+            let Some(state) = state.upgrade().filter(|state| cx.try_global::<Session>().is_some_and(|s| s.state == *state)) else { return };
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    match read {
+                        Some(Ok(frame)) => a.insert(frame),
+                        other => {
+                            log::warn!("snip: a picture of the buffer could not be read: {:?}", other.map(|r| r.map(|_| ())));
+                            a.panel = Some(Options::Buffer);
+                            a.shelf.error = Some(ShelfError::Read);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        });
+    })
+    .detach();
 }
 
 /// A button of the annotation bar.
@@ -1348,6 +1518,31 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
                 cx.notify();
             });
             annot_after(cx);
+        }
+        BarAction::Piece(choice) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.choose_piece(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CropPiece => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.gesture.abort(&mut a.doc);
+                    a.doc.toggle_crop();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Buffer => toggle_buffer(&state, cx),
+        BarAction::SaveToBuffer => save_to_buffer(&state, cx),
+        BarAction::BufferInsert(id) => insert_from_buffer(&state, id, cx),
+        BarAction::BufferRemove(id) => {
+            buffer_work(&state, move |dir| crate::snip::buffer::remove(dir, id).map_err(|e| (ShelfError::Remove, e.to_string())).map(|()| None), cx);
         }
         BarAction::Layer(to) => {
             state.update(cx, |s, cx| {

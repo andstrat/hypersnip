@@ -13,7 +13,7 @@ use super::annotate::{Options, box_choice_picture, hsla_of, look_picture, shape_
 use super::bar::{self, Colors, PopupGlass};
 use crate::annot::boxed::{BoxChoice, BoxLook};
 use crate::annot::line::{Choice, Look, LabelChoice};
-use crate::annot::model::{CensorMode, Color, Layer, STANDARD, Tool};
+use crate::annot::model::{CensorMode, Color, Layer, PieceChoice, STANDARD, Tool};
 use crate::annot::shapes::Entry;
 use crate::text;
 
@@ -46,6 +46,15 @@ pub enum BarAction {
     Cut,
     CopyPiece,
     Paste,
+    /// A button of the strip at a piece (drawn by the overlay).
+    Piece(PieceChoice),
+    /// Crop mode for the selected piece, on or off (a button of the same strip).
+    CropPiece,
+    /// Opens or closes the buffer's panel (drawn by the overlay, beside the bar), and what is done in it.
+    Buffer,
+    SaveToBuffer,
+    BufferInsert(u64),
+    BufferRemove(u64),
     Undo,
     Redo,
     Copy,
@@ -238,6 +247,7 @@ impl Render for AnnotBarView {
             let color = a.doc.selected.and_then(|id| a.doc.item(id)).map_or(a.doc.color, |i| i.color);
             Some((a.doc.box_look()?, color, a.panel == Some(Options::Box), a.doc.corners_offered()))
         });
+        let buffering = self.state.read(cx).annot.as_ref().is_some_and(|a| a.panel == Some(Options::Buffer));
         let (tool, color, custom, size, censor_mode, connect_steps, can_undo, can_redo, can_take, can_paste) = {
             let st = self.state.read(cx);
             match st.annot.as_ref() {
@@ -329,6 +339,9 @@ impl Render for AnnotBarView {
             .items_center()
             .child(icon_button("annot-undo", IconName::Undo2, text::undo().into(), false, can_undo, &c, BarAction::Undo, cx))
             .child(icon_button("annot-redo", IconName::Redo2, text::redo().into(), false, can_redo, &c, BarAction::Redo, cx))
+            .child(sep(&c))
+            .child(icon_button("annot-keep", IconName::ImageDown, text::save_to_buffer_tip().into(), false, true, &c, BarAction::SaveToBuffer, cx))
+            .child(icon_button("annot-buffer", IconName::Images, text::buffer_tip().into(), buffering, true, &c, BarAction::Buffer, cx))
             .child(sep(&c))
             .child(icon_button("annot-copy", IconName::Copy, text::copy().into(), false, true, &c, BarAction::Copy, cx))
             .child(icon_button("annot-save", IconName::Save, text::save_tip().into(), false, true, &c, BarAction::Save, cx))

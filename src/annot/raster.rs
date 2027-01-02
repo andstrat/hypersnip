@@ -102,10 +102,7 @@ pub fn render_ordered(frame: &mut Frame, origin: (i32, i32), order: &[Item], lin
                 let px = local_rect(r).to_rect(&Rect::new(0, 0, w as i32, h as i32));
                 censor::apply(pm.data_mut(), w, h, px, *mode, it.width, Color(it.color.2, it.color.1, it.color.0));
             }
-            Kind::Piece { at, bitmap } => {
-                let at = local(*at);
-                blit(&mut pm, bitmap, (at.0.round() as i32, at.1.round() as i32));
-            }
+            Kind::Piece { .. } => draw_piece(&mut pm, it, origin),
             Kind::Recolour { at, bitmap } => {
                 let at = local(*at);
                 blit_changed(&mut pm, bitmap, (at.0.round() as i32, at.1.round() as i32));
@@ -125,10 +122,7 @@ pub fn render_ordered(frame: &mut Frame, origin: (i32, i32), order: &[Item], lin
                             let px = local_rect(r).to_rect(&Rect::new(0, 0, w as i32, h as i32));
                             censor::apply(seen.data_mut(), w, h, px, *mode, later.width, Color(later.color.2, later.color.1, later.color.0));
                         }
-                        Kind::Piece { at, bitmap } => {
-                            let at = local(*at);
-                            blit(&mut seen, bitmap, (at.0.round() as i32, at.1.round() as i32));
-                        }
+                        Kind::Piece { .. } => draw_piece(&mut seen, later, origin),
                         Kind::Recolour { at, bitmap } => {
                             let at = local(*at);
                             blit_changed(&mut seen, bitmap, (at.0.round() as i32, at.1.round() as i32));
@@ -512,6 +506,83 @@ fn blit(pm: &mut Pixmap, b: &model::Bitmap, at: (i32, i32)) {
     }
 }
 
+/// A piece on the pixmap of the picture whose top-left is `origin`. Untouched, its pixels are copied as they are; else it is its
+/// picture, faded as one.
+fn draw_piece(pm: &mut Pixmap, it: &Item, origin: (i32, i32)) {
+    let Kind::Piece { at, bitmap, look, .. } = &it.kind else { return };
+    let at = ((at.0 - origin.0 as f32).round() as i32, (at.1 - origin.1 as f32).round() as i32);
+    if it.kind.untouched() {
+        blit(pm, bitmap, at);
+    } else if let Some((picture, off)) = piece_picture(it) {
+        let faded = PixmapPaint { opacity: f32::from(look.opacity) / 100.0, ..Default::default() };
+        pm.draw_pixmap(at.0 + off.0, at.1 + off.1, picture.as_ref(), &faded, Transform::identity(), None);
+    }
+}
+
+/// How dark a drop shadow is at its darkest, of 255.
+const SHADOW_ALPHA: f32 = 100.0;
+
+/// A piece at its shown size with its border and shadow, before its opacity, and where the picture's top-left lies from the piece's.
+/// The screen and the file both show this one, so that they cannot differ.
+pub fn piece_picture(it: &Item) -> Option<(Pixmap, (i32, i32))> {
+    let Kind::Piece { at, size, shown, bitmap, look, .. } = &it.kind else { return None };
+    let around = it.bounds().translate((-at.0, -at.1));
+    let off = (around.l.floor() as i32, around.t.floor() as i32);
+    let mut pm = Pixmap::new((around.r.ceil() as i32 - off.0).max(1) as u32, (around.b.ceil() as i32 - off.1).max(1) as u32)?;
+    // the picture rectangle in the pixmap
+    let picture = FRect { l: -off.0 as f32, t: -off.1 as f32, r: (size.0 as i32 - off.0) as f32, b: (size.1 as i32 - off.1) as f32 };
+    let framed = if look.border.is_some() { picture.inflate(it.width) } else { picture };
+    if let Some(unit) = look.shadow {
+        shadow(&mut pm, framed.translate((model::SHADOW_OFF * unit, model::SHADOW_OFF * unit)), model::SHADOW_BLUR * unit);
+    }
+    if let Some(dash) = look.border {
+        // (a rectangle's border, its inner edge on the picture's)
+        let mut b = Boxed::new(picture.inflate(it.width / 2.0));
+        b.look.dash = dash;
+        draw_box(&mut pm, &b, it.color, it.width);
+    }
+    // (a captured picture's alpha is not to be trusted: every pixel of it is opaque)
+    let rows = bitmap.bgra.chunks_exact(bitmap.w as usize * 4).skip(shown.y as usize).take(shown.h as usize);
+    let cut = rows.flat_map(|row| row[shown.x as usize * 4..(shown.x + shown.w) as usize * 4].chunks_exact(4));
+    let mut rgba: Vec<u8> = cut.flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    if *size != (shown.w, shown.h) {
+        // (a filter that widens with the reduction, so that small text stays readable)
+        let full = image::RgbaImage::from_raw(shown.w, shown.h, rgba)?;
+        rgba = image::imageops::resize(&full, size.0, size.1, image::imageops::FilterType::CatmullRom).into_raw();
+    }
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let data = pm.data_mut();
+    for y in 0..size.1 as i32 {
+        for x in 0..size.0 as i32 {
+            let (dx, dy) = (x - off.0, y - off.1);
+            if dx < 0 || dy < 0 || dx >= pw || dy >= ph {
+                continue;
+            }
+            let s = (y as usize * size.0 as usize + x as usize) * 4;
+            let d = (dy as usize * pw as usize + dx as usize) * 4;
+            data[d..d + 3].copy_from_slice(&rgba[s..s + 3]);
+            data[d + 3] = 255;
+        }
+    }
+    Some((pm, off))
+}
+
+/// A soft black rectangle on the empty pixmap: full inside `r`, fading out over `soft` pixels to each side of its edge.
+fn shadow(pm: &mut Pixmap, r: FRect, soft: f32) {
+    let ramp = |v: f32, lo: f32, hi: f32| {
+        let t = ((v - lo + soft).min(hi + soft - v) / (2.0 * soft.max(0.5))).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let w = pm.width() as usize;
+    let across: Vec<f32> = (0..w).map(|x| ramp(x as f32 + 0.5, r.l, r.r)).collect();
+    for (y, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
+        let down = ramp(y as f32 + 0.5, r.t, r.b);
+        for (p, a) in row.chunks_exact_mut(4).zip(&across) {
+            p[3] = (SHADOW_ALPHA * a * down).round() as u8;
+        }
+    }
+}
+
 /// A background fill's: only the pixels it changed, those with an alpha. (Not for pieces: a captured picture's alpha is not to be
 /// trusted.)
 fn blit_changed(pm: &mut Pixmap, b: &model::Bitmap, at: (i32, i32)) {
@@ -634,6 +705,8 @@ fn blend_mask(pm: &mut Pixmap, mask: &gdi_text::Mask, at: (i32, i32), c: Color) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annot::model::PieceLook;
+    use crate::annot::line::Dash;
     use crate::annot::model::{CensorMode, Doc, Tool};
 
     /// A frame of one colour (B G R).
@@ -753,6 +826,92 @@ mod tests {
         }
         let before: [u64; 3] = [12075523837071011320, 13873655212640737079, 1397777816149446966];
         assert_eq!(sums, before);
+    }
+
+    #[test]
+    fn an_untouched_piece_is_the_same_pixel_for_pixel_as_before_there_were_looks() {
+        let pixels: Vec<u8> = (0..40 * 30 * 4).map(|i| (i % 251) as u8).collect();
+        let mut d = doc();
+        let it = item(&mut d, Tool::Area, Kind::piece((20.0, 30.0), model::Bitmap::new(40, 30, pixels)), 4.0);
+        let mut f = flat(100, 100, [10, 20, 30]);
+        assert!(render(&mut f, (0, 0), &[it], false));
+        assert_eq!(checksum(&f), 14621701538285384430);
+    }
+
+    /// A white piece 40 x 30 whose alpha is all zero, as a capture may give it, shown `size` large at (50, 50).
+    fn formatted(size: (u32, u32), look: PieceLook) -> Item {
+        let pixels: Vec<u8> = [255, 255, 255, 0].repeat(40 * 30);
+        let mut d = doc();
+        d.color = Color(255, 0, 0);
+        let mut it = item(&mut d, Tool::Area, Kind::piece((50.0, 50.0), model::Bitmap::new(40, 30, pixels)), 4.0);
+        let Kind::Piece { size: s, look: l, .. } = &mut it.kind else { unreachable!() };
+        (*s, *l) = (size, look);
+        it
+    }
+
+    fn shown(it: Item) -> Frame {
+        let mut f = flat(200, 200, [100, 100, 100]);
+        assert!(render(&mut f, (0, 0), &[it], false));
+        f
+    }
+
+    #[test]
+    fn a_resized_piece_is_drawn_at_its_shown_size_and_opaque() {
+        let f = shown(formatted((20, 15), PieceLook::default()));
+        assert_eq!((at(&f, 50, 50), at(&f, 69, 64)), ([255, 255, 255], [255, 255, 255]));
+        assert_eq!((at(&f, 70, 60), at(&f, 60, 65)), ([100, 100, 100], [100, 100, 100]));
+        let f = shown(formatted((80, 60), PieceLook::default()));
+        assert_eq!(at(&f, 129, 109), [255, 255, 255]);
+    }
+
+    #[test]
+    fn a_cropped_piece_shows_its_part_alone_resized_and_framed_too() {
+        // 40 x 30, red on the left half and white on the right
+        let pixels: Vec<u8> = (0..30).flat_map(|_| (0..40).flat_map(|x| if x < 20 { [0, 0, 255, 0] } else { [255, 255, 255, 0] })).collect();
+        for (size, look) in [((20, 30), PieceLook::default()), ((40, 60), PieceLook { border: Some(Dash::Solid), ..PieceLook::default() })] {
+            let mut d = doc();
+            let mut it = item(&mut d, Tool::Area, Kind::piece((50.0, 50.0), model::Bitmap::new(40, 30, pixels.clone())), 4.0);
+            let Kind::Piece { size: s, shown, look: l, .. } = &mut it.kind else { unreachable!() };
+            (*s, shown.x, shown.w, *l) = (size, 20, 20, look);
+            let f = self::shown(it);
+            let (r, b) = (50 + size.0, 50 + size.1);
+            for (x, y) in [(50, 50), (r - 1, b - 1)] {
+                assert_eq!(at(&f, x, y), [255, 255, 255], "{size:?}: ({x}, {y})");
+            }
+            assert_eq!(at(&f, r + 8, 55), [100, 100, 100], "{size:?}");
+        }
+    }
+
+    #[test]
+    fn a_border_lies_around_the_picture_and_covers_none_of_it() {
+        for dash in [Dash::Solid, Dash::Dashed, Dash::Dotted] {
+            let f = shown(formatted((40, 30), PieceLook { border: Some(dash), ..PieceLook::default() }));
+            for (x, y) in (50..80).flat_map(|y| (50..90).map(move |x| (x, y))) {
+                assert_eq!(at(&f, x, y), [255, 255, 255], "{dash:?}: ({x}, {y})");
+            }
+            let red = (46..94).filter(|x| at(&f, *x, 47) == [0, 0, 255]).count();
+            assert!(red > 8, "{dash:?}: {red}");
+            assert_eq!(at(&f, 60, 44), [100, 100, 100], "no wider than its width");
+        }
+        let f = shown(formatted((40, 30), PieceLook { border: Some(Dash::Solid), ..PieceLook::default() }));
+        assert_eq!((at(&f, 46, 60), at(&f, 93, 60), at(&f, 60, 46), at(&f, 60, 83)), ([0, 0, 255], [0, 0, 255], [0, 0, 255], [0, 0, 255]));
+    }
+
+    #[test]
+    fn a_shadow_darkens_below_and_to_the_right_only() {
+        let f = shown(formatted((40, 30), PieceLook { shadow: Some(1.0), ..PieceLook::default() }));
+        assert!(at(&f, 92, 70)[0] < 90, "right: {:?}", at(&f, 92, 70));
+        assert!(at(&f, 70, 82)[0] < 90, "below: {:?}", at(&f, 70, 82));
+        assert_eq!((at(&f, 47, 60), at(&f, 70, 47)), ([100, 100, 100], [100, 100, 100]));
+        assert_eq!(at(&f, 60, 60), [255, 255, 255]);
+    }
+
+    #[test]
+    fn half_opacity_lets_the_background_through_picture_and_border_alike() {
+        let f = shown(formatted((40, 30), PieceLook { border: Some(Dash::Solid), shadow: Some(1.0), opacity: 50 }));
+        let near = |p: [u8; 3], want: [u8; 3]| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(near(at(&f, 60, 60), [178, 178, 178]), "{:?}", at(&f, 60, 60));
+        assert!(near(at(&f, 60, 47), [50, 50, 178]), "{:?}", at(&f, 60, 47));
     }
 
     #[test]
@@ -993,7 +1152,7 @@ mod tests {
                     6 => Kind::Marker(vec![a, b, c]),
                     7 | 8 => Kind::number(a, plain.next_number(), None),
                     9 => Kind::Censor { r: small, mode: [CensorMode::Solid, CensorMode::Pixelate, CensorMode::Blur][pick(modes) as usize] },
-                    10 => Kind::Piece { at: a, bitmap: model::Bitmap::new(20, 20, pixels) },
+                    10 => Kind::piece(a, model::Bitmap::new(20, 20, pixels)),
                     11 => Kind::Fill(small),
                     12 => Kind::Erase(vec![a, (a.0 + 15.0, a.1 + 9.0)]),
                     13 => Kind::Lens { at: a },

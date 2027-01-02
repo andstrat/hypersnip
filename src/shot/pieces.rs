@@ -51,6 +51,33 @@ impl Annot {
         Some((bitmap, around))
     }
 
+    /// What "Save to buffer" saves: the chosen area, else the selected piece's picture, else the whole snip. An area or a piece is
+    /// cut from the composite, never taken from a piece's own bitmap: that one does not know what was drawn over it.
+    pub fn for_buffer(&mut self, sources: &[Source]) -> Option<ToKeep> {
+        self.doc.finish_edit();
+        let sel = self.doc.sel;
+        let piece = || self.doc.item(self.doc.selected?).filter(|i| matches!(i.kind, Kind::Piece { .. })).map(Item::picture_rect);
+        let Some(r) = self.doc.area.or_else(piece) else {
+            return Some(ToKeep::Whole { region: sel, items: self.doc.items.clone(), connect_steps: self.doc.connect_steps });
+        };
+        let whole = self.composite(sources, sel)?;
+        let part = Part { rect: sel, width: whole.width, height: whole.height, bgra: &whole.bgra, light: None };
+        crop_parts(&[part], r.to_rect(&sel)).map(ToKeep::Cut)
+    }
+
+    /// A picture of the buffer is laid in the middle of what is seen of the snip.
+    pub fn insert(&mut self, f: Frame) {
+        let bitmap = Bitmap::new(f.width, f.height, f.bgra);
+        if self.register(&bitmap).is_none() {
+            return;
+        }
+        let s = self.doc.sel_f();
+        let middle = self.to_doc(((s.l + s.r) / 2.0, (s.t + s.b) / 2.0));
+        self.gesture.abort(&mut self.doc);
+        self.doc.insert(bitmap, middle);
+        self.panel = None;
+    }
+
     /// The overlay can only draw a bitmap it has a picture of.
     fn register(&mut self, bitmap: &Bitmap) -> Option<()> {
         let image = image::RgbaImage::from_raw(bitmap.w, bitmap.h, bitmap.bgra.clone())?;
@@ -144,7 +171,7 @@ impl Annot {
     pub fn copy_piece(&mut self, sources: &[Source]) {
         if let Some(r) = self.doc.area {
             if let Some((bitmap, _)) = self.take(sources, r) {
-                self.doc.clip = Some((bitmap, (r.l, r.t)));
+                self.doc.clip = Some((bitmap.clone(), self.doc.copied_area((r.l, r.t), &bitmap)));
             }
         } else if let Some(piece) = self.doc.selected_piece() {
             self.doc.clip = Some(piece);
@@ -154,7 +181,7 @@ impl Annot {
     pub fn cut(&mut self, sources: &[Source]) {
         if let Some(r) = self.doc.area {
             if let Some((bitmap, fill)) = self.take(sources, r) {
-                self.doc.clip = Some((bitmap, (r.l, r.t)));
+                self.doc.clip = Some((bitmap.clone(), self.doc.copied_area((r.l, r.t), &bitmap)));
                 self.doc.clear_area(r, fill);
             }
         } else if self.doc.selected_piece().is_some() {
@@ -176,6 +203,12 @@ impl Annot {
             }
         }
     }
+}
+
+/// A picture for the buffer. The whole snip is rendered where it is written, as Copy renders it.
+pub enum ToKeep {
+    Cut(Frame),
+    Whole { region: Rect, items: Vec<Item>, connect_steps: bool },
 }
 
 /// The colour most of the points have in `f`, the picture of `rect`; points outside are moved to its edge. Colours are counted in
@@ -201,9 +234,10 @@ fn common_colour(f: &Frame, rect: Rect, points: impl Iterator<Item = PtF>) -> Op
 #[cfg(test)]
 mod tests {
     // (explicit names: a glob would bring in the toolkit's `test` attribute)
-    use super::{Annot, Color, FRect, Frame, Kind, Rect, Source, raster};
+    use super::{Annot, Color, FRect, Frame, Kind, Rect, Source, ToKeep, raster};
     use crate::annot::gesture::Done;
-    use crate::annot::model::{CensorMode, Tool};
+    use crate::annot::line::Dash;
+    use crate::annot::model::{CensorMode, Handle, PieceChoice, PieceLook, Tool};
 
     const BACK: [u8; 4] = [200, 200, 200, 255];
 
@@ -542,6 +576,191 @@ mod tests {
         assert_eq!(a.doc.undo_depth(), 1);
         a.doc.undo();
         assert!(a.doc.items.is_empty());
+    }
+
+    /// The square copied and pasted at (36, 36), then shown `size` large with this opacity.
+    fn pasted(a: &mut Annot, src: &[Source], size: u32, opacity: u8) -> u32 {
+        a.doc.area = Some(SQUARE);
+        a.copy_piece(src);
+        assert!(a.doc.paste());
+        let id = a.doc.selected.unwrap();
+        let mut it = a.doc.item(id).unwrap().clone();
+        let Kind::Piece { size: s, look, .. } = &mut it.kind else { panic!() };
+        (*s, look.opacity) = ((size, size), opacity);
+        a.doc.replace_item(id, it);
+        id
+    }
+
+    #[test]
+    fn a_censor_over_a_shrunk_piece_hides_it_in_the_file_and_in_the_preview() {
+        let (src, mut a) = (sources(), annot());
+        pasted(&mut a, &src, 6, 100);
+        a.doc.tool = Tool::Censor;
+        let r = FRect { l: 36.0, t: 36.0, r: 42.0, b: 42.0 };
+        let id = put(&mut a, Kind::Censor { r, mode: CensorMode::Solid }, Color(0, 255, 0), 1.0);
+        all(&export(&a, &src), (36, 36, 42, 42), GREEN, "in the file");
+        a.refresh_patches(&src);
+        assert!(a.patch_bytes(id).unwrap().as_chunks::<4>().0.iter().all(|p| *p == GREEN), "on the screen");
+    }
+
+    #[test]
+    fn a_glass_made_before_a_piece_shows_it_as_faded_as_it_is() {
+        for (opacity, want) in [(100, [200, 200, 200, 255]), (50, [100, 100, 227, 255])] {
+            let (src, mut a) = (sources(), annot());
+            // a glass over the red half of the square, then a piece of the grey page laid over the square
+            let lens = put(&mut a, Kind::Lens { at: (27.0, 25.0) }, Color(0, 0, 255), 12.0);
+            a.doc.area = Some(FRect { l: 60.0, t: 60.0, r: 70.0, b: 70.0 });
+            a.copy_piece(&src);
+            assert!(a.doc.paste());
+            let id = a.doc.selected.unwrap();
+            let mut it = a.doc.item(id).unwrap().moved((20.0 - 76.0, 20.0 - 76.0));
+            let Kind::Piece { look, .. } = &mut it.kind else { panic!() };
+            look.opacity = opacity;
+            a.doc.replace_item(id, it);
+            let f = export(&a, &src);
+            // (beside the piece, in the glass: it shows (29, 25), where the piece lies over red)
+            let p = f.pixel(31, 25);
+            assert!(p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "{opacity} %: {p:?}");
+            a.refresh_patches(&src);
+            let r = a.doc.item(lens).unwrap().bounds().inflate(1.0).to_rect(&a.doc.sel);
+            let i = (((25 - r.top) * r.width() + 31 - r.left) * 4) as usize;
+            assert_eq!(a.patch_bytes(lens).unwrap()[i..i + 4], p, "{opacity} %: on the screen");
+        }
+    }
+
+    #[test]
+    fn a_colour_or_a_size_touches_a_piece_only_when_it_has_a_border() {
+        let (src, mut a) = (sources(), annot());
+        pasted(&mut a, &src, 10, 100);
+        a.doc.set_color(Color(0, 0, 255));
+        a.doc.set_size(2);
+        assert_eq!(a.doc.undo_depth(), 1, "the paste alone");
+        // the border takes the colour and size chosen before it was on
+        a.doc.choose_piece(PieceChoice::Border(Some(Dash::Solid)));
+        let it = a.doc.item(a.doc.selected.unwrap()).unwrap().clone();
+        assert_eq!((it.color, it.width), (Color(0, 0, 255), 7.0));
+        assert_eq!(export(&a, &src).pixel(33, 40), BLUE);
+        a.doc.set_color(Color(0, 255, 0));
+        assert_eq!(export(&a, &src).pixel(33, 40), GREEN);
+        a.doc.set_size(0);
+        assert_eq!(a.doc.item(it.id).unwrap().width, 2.5);
+        assert_eq!(a.doc.undo_depth(), 4);
+        a.doc.undo();
+        a.doc.undo();
+        a.doc.undo();
+        assert_eq!(a.doc.piece_shown(), Some((it.id, PieceLook::default())));
+        assert_eq!(a.doc.piece_look.border, Some(Dash::Solid), "later pieces get it all the same");
+    }
+
+    #[test]
+    fn a_formatted_piece_is_copied_with_its_size_and_look_and_new_ones_start_with_the_last_choice() {
+        let (src, mut a) = (sources(), annot());
+        let first = pasted(&mut a, &src, 6, 100);
+        a.doc.choose_piece(PieceChoice::Border(Some(Dash::Dashed)));
+        a.doc.choose_piece(PieceChoice::Shadow(true));
+        a.doc.choose_piece(PieceChoice::Opacity(50));
+        a.copy_piece(&src);
+        a.doc.piece_look = PieceLook::default();
+        a.doc.set_color(Color(0, 255, 0));
+        a.doc.selected = None;
+        assert!(a.doc.paste());
+        let (was, now) = (a.doc.item(first).unwrap().clone(), a.doc.item(a.doc.selected.unwrap()).unwrap().clone());
+        let (Kind::Piece { size, look, .. }, Kind::Piece { size: s, look: l, .. }) = (&was.kind, &now.kind) else { panic!() };
+        assert_eq!((size, look), (s, l));
+        assert_eq!(was.width, now.width);
+        assert_ne!(now.color, Color(0, 255, 0), "the copy keeps its border's colour");
+        assert_ne!(was.picture_rect().l, now.picture_rect().l);
+    }
+
+    fn kept(a: &mut Annot, src: &[Source]) -> Frame {
+        match a.for_buffer(src).unwrap() {
+            ToKeep::Cut(f) => f,
+            ToKeep::Whole { region, items, connect_steps } => crate::shot::finish::crop_annotated(src, region, &items, connect_steps).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_saved_area_or_piece_holds_the_censor_over_it_and_no_dim() {
+        let (src, mut a) = (sources(), annot());
+        pasted(&mut a, &src, 10, 100);
+        put(&mut a, Kind::Censor { r: FRect { l: 36.0, t: 36.0, r: 41.0, b: 46.0 }, mode: CensorMode::Solid }, Color(0, 255, 0), 1.0);
+        put(&mut a, Kind::Spotlight(FRect { l: 80.0, t: 80.0, r: 90.0, b: 90.0 }), Color(0, 0, 0), 1.0);
+        // the selected piece: its picture alone, as it is seen
+        let f = kept(&mut a, &src);
+        assert_eq!((f.width, f.height), (10, 10));
+        all(&f, (0, 0, 5, 10), GREEN, "censored");
+        assert_eq!(f.pixel(7, 5), [0, 0, 255, 255], "not dimmed");
+        // an area over both
+        a.doc.area = Some(FRect { l: 30.0, t: 30.0, r: 50.0, b: 50.0 });
+        let f = kept(&mut a, &src);
+        assert_eq!((f.width, f.height), (20, 20));
+        all(&f, (6, 6, 11, 16), GREEN, "censored in the area");
+        assert_eq!(f.pixel(1, 1), BACK);
+        // the whole snip is what Copy gives, dim and all
+        (a.doc.area, a.doc.selected) = (None, None);
+        assert_eq!(kept(&mut a, &src), export(&a, &src));
+    }
+
+    #[test]
+    fn a_cropped_piece_is_saved_and_copied_as_it_is_shown_and_its_copy_can_be_uncropped() {
+        let (src, mut a) = (sources(), annot());
+        a.doc.area = Some(FRect { l: 10.0, t: 10.0, r: 50.0, b: 50.0 });
+        a.copy_piece(&src);
+        assert!(a.doc.paste());
+        let first = a.doc.selected.unwrap();
+        // the right half alone is left: the red square is in its middle
+        a.doc.area = None;
+        let whole = kept(&mut a, &src);
+        let it = a.doc.item(first).unwrap().clone();
+        let r = it.picture_rect();
+        let mid = (r.t + r.b) / 2.0;
+        a.doc.tool = Tool::Select;
+        let cut = a.doc.cropped_piece(&it, Handle::W, (r.l, mid), (r.l + 20.0, mid));
+        a.doc.replace_item(first, cut);
+        let f = kept(&mut a, &src);
+        assert_eq!((f.width, f.height), (20, 40));
+        assert!((0..20).all(|x| f.pixel(x, 15) == whole.pixel(x + 20, 15)), "the shown pixels alone");
+        a.copy_piece(&src);
+        a.doc.selected = None;
+        assert!(a.doc.paste());
+        let copy = a.doc.item(a.doc.selected.unwrap()).unwrap().clone();
+        let (Kind::Piece { shown, .. }, r) = (&copy.kind, copy.picture_rect()) else { panic!() };
+        assert_eq!((shown.x, shown.w, r.width()), (20, 20, 20.0));
+        let back = a.doc.cropped_piece(&copy, Handle::W, (r.l, r.t), (r.l - 90.0, r.t));
+        assert_eq!(back.picture_rect().width(), 40.0);
+    }
+
+    #[test]
+    fn crop_mode_ends_when_left_or_when_a_tool_is_chosen() {
+        let (src, mut a) = (sources(), annot());
+        pasted(&mut a, &src, 10, 100);
+        a.doc.toggle_crop();
+        assert!(a.leave_crop() && a.doc.cropping().is_none() && a.doc.selected.is_some());
+        assert!(!a.leave_crop(), "nothing left to leave: Enter finishes the snip again");
+        a.doc.toggle_crop();
+        a.pick_tool(Tool::Select);
+        assert_eq!(a.doc.cropping(), None);
+    }
+
+    #[test]
+    fn an_inserted_picture_leaves_room_is_never_enlarged_and_a_second_lies_beside_it() {
+        let insert = |w, h| {
+            let mut a = Annot::new(Rect::new(0, 0, 800, 600), Rect::new(0, 0, 800, 600), 1.0);
+            a.insert(Frame::filled(w, h, BACK));
+            let r = a.doc.items[0].picture_rect();
+            ((r.l, r.t, r.width(), r.height()), a)
+        };
+        let (small, mut a) = insert(200, 100);
+        assert_eq!(small, (300.0, 250.0, 200.0, 100.0));
+        assert_eq!((a.doc.tool, a.doc.selected), (Tool::Select, Some(a.doc.items[0].id)));
+        assert_eq!(a.doc.undo_depth(), 1);
+        a.insert(Frame::filled(200, 100, BACK));
+        assert_eq!(a.doc.items[1].picture_rect().l, 316.0);
+        a.doc.undo();
+        a.doc.undo();
+        assert!(a.doc.items.is_empty());
+        assert_eq!(insert(1600, 900).0, (80.0, 120.0, 640.0, 360.0));
+        assert_eq!(insert(800, 600).0, (80.0, 60.0, 640.0, 480.0));
     }
 
     #[test]

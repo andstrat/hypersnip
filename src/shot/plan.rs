@@ -31,7 +31,7 @@ pub const TOOLBAR_TOP: f32 = 20.0;
 /// 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo, copy, save, save as, pin, OCR and close (8 of 32,
 /// 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the groups.)
 /// It was 740, and 60 to 80 px stood empty at the right of both rows.
-pub const ANNOT_BAR_W: f32 = 758.0;
+pub const ANNOT_BAR_W: f32 = 770.0;
 pub const ANNOT_BAR_H: f32 = 88.0;
 pub const ANNOT_BAR_GAP: f32 = 12.0;
 
@@ -132,6 +132,15 @@ pub fn strip_rect(text: &Rect, m: &Monitor, bar: &Rect, width: f32) -> Rect {
 /// The strip at a line's text, logical px: seven buttons with pictures of 30, the font button of 52, three rules of 9, 2 between
 /// them and 3 around.
 pub const TEXT_STRIP_W: f32 = 7.0 * 30.0 + 52.0 + 3.0 * 9.0 + 10.0 * 2.0 + 6.0;
+/// The strip at a piece: four borders, the shadow, two steps of the opacity around its number of 46, "Crop" and "Keep in buffer",
+/// buttons of 28, three rules of 9, 2 between them and 3 around.
+pub const PIECE_STRIP_W: f32 = 9.0 * 28.0 + 46.0 + 3.0 * 9.0 + 12.0 * 2.0 + 6.0;
+/// The buffer's panel: the line of words, then two rows of five thumbnails of 104 x 74 with 8 between them and 10 around.
+pub const BUFFER_PANEL_W: f32 = 10.0 + 5.0 * 104.0 + 4.0 * 8.0 + 10.0;
+pub const BUFFER_PANEL_H: f32 = 10.0 + 20.0 + 8.0 + 2.0 * 74.0 + 8.0 + 10.0;
+/// A thumbnail's box within its button.
+pub const THUMB_W: f32 = 94.0;
+pub const THUMB_H: f32 = 64.0;
 /// Its card of font and size: the word of 64, four buttons of 44 with 2 between them; two rows as the options' are.
 pub const TEXT_CARD_W: f32 = 10.0 + 64.0 + 182.0 + 10.0;
 pub const TEXT_CARD_H: f32 = 10.0 + 2.0 * 34.0 + 6.0 + 10.0;

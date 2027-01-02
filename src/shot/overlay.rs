@@ -180,6 +180,7 @@ impl Render for OverlayView {
         let accent_colour = accent(cx);
         let mut strip = None;
         let mut label_strip_shown = None;
+        let mut piece_strip_shown = None;
         let mut panel = None;
         let (m, target, limit, mode, dragging, annotating, layer, handles) = {
             let st = self.state.read(cx);
@@ -200,7 +201,8 @@ impl Render for OverlayView {
                     strip = style_strip(a, &m, st.model.monitors(), accent_colour, cx);
                     let monitors = st.model.monitors();
                     label_strip_shown = label_strip(a, &m, monitors, cx);
-                    panel = line_panel(a, &m, monitors, cx).or_else(|| box_panel(a, &m, monitors, cx)).or_else(|| shape_picker(a, &m, monitors, cx)).or_else(|| label_card(a, &m, monitors, cx));
+                    piece_strip_shown = piece_strip(a, &m, monitors, cx);
+                    panel = line_panel(a, &m, monitors, cx).or_else(|| box_panel(a, &m, monitors, cx)).or_else(|| shape_picker(a, &m, monitors, cx)).or_else(|| label_card(a, &m, monitors, cx)).or_else(|| buffer_panel(a, &m, monitors, cx));
                     (m, Some(a.doc.sel), st.model.limit(), st.model.mode(), false, true, Some(layers), handles)
                 }
                 None => (m, st.model.highlight(), st.model.limit(), st.model.mode(), st.model.dragging(), false, None, Vec::new()),
@@ -276,6 +278,7 @@ impl Render for OverlayView {
         }
         root = root.children(strip);
         root = root.children(label_strip_shown);
+        root = root.children(piece_strip_shown);
         let (panel, place) = panel.unzip();
         if self.panel != place {
             self.panel = place;
@@ -477,6 +480,167 @@ fn label_strip(a: &Annot, m: &Monitor, monitors: &[Monitor], cx: &App) -> Option
         .child(rule())
         .child(more);
     Some(strip)
+}
+
+/// The strip at the selected piece: border, drop shadow, opacity, "Crop" and "Keep in buffer". A press on it stops here.
+fn piece_strip(a: &Annot, m: &Monitor, monitors: &[Monitor], cx: &App) -> Option<Stateful<Div>> {
+    use crate::annot::boxed::{OPACITY_MIN, OPACITY_STEP};
+    use crate::annot::line::Dash;
+    use crate::annot::model::{Color, PieceChoice};
+    let shown = a.piece_strip(monitors)?;
+    if shown.monitor != m.rect {
+        return None;
+    }
+    let (x, y, ..) = geom::to_local(m, shown.strip);
+    let (theme, _) = super::bar::look_of(cx);
+    let c = super::bar::Colors::of(&theme);
+    let chosen = shown.look;
+    let rule = || div().w(px(1.)).h(px(18.)).mx(px(4.)).flex_shrink_0().bg(c.separator);
+    let button = |i: usize, lit: bool, tip: &'static str, action: BarAction| label_button(("piece", i), lit, 28.0, 26.0, tip, action, &c);
+    let icon = |name: IconName| Icon::new(name).size(px(15.));
+    let borders = [None, Some(Dash::Solid), Some(Dash::Dashed), Some(Dash::Dotted)].into_iter().enumerate().map(|(i, dash)| {
+        let choice = PieceChoice::Border(dash);
+        let lit = chosen.has(choice);
+        let b = button(i, lit, crate::text::piece_choice(choice), BarAction::Piece(choice));
+        match dash {
+            // (a small framed box in the style, as the rectangle's button in the bar shows its border)
+            Some(d) => {
+                let rgb: Rgba = if lit { c.on_accent } else { c.text }.into();
+                let ink = Color((rgb.r * 255.0).round() as u8, (rgb.g * 255.0).round() as u8, (rgb.b * 255.0).round() as u8);
+                b.child(annotate::border_picture(d, ink))
+            }
+            None => b.child(icon(IconName::Ban)),
+        }
+    });
+    let shadow = PieceChoice::Shadow(chosen.shadow.is_none());
+    let step = |i: usize, by: i16, name: IconName, tip: &'static str| {
+        let to = (i16::from(chosen.opacity) + by).clamp(i16::from(OPACITY_MIN), 100) as u8;
+        button(i, false, tip, BarAction::Piece(PieceChoice::Opacity(to))).child(icon(name))
+    };
+    let by = i16::from(OPACITY_STEP);
+    let strip = div()
+        .id("piece-strip")
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(plan::PIECE_STRIP_W))
+        .h(px(plan::STRIP_H))
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .px(px(3.))
+        .rounded(px(9.))
+        .bg(Hsla { a: 1.0, ..theme.palette.card_bg })
+        .text_color(c.text)
+        .text_size(px(12.))
+        .shadow_md()
+        .cursor_default()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(borders)
+        .child(rule())
+        .child(button(4, chosen.shadow.is_some(), crate::text::piece_choice(shadow), BarAction::Piece(shadow)).child(icon(IconName::Layers2)))
+        .child(rule())
+        .child(step(5, -by, IconName::Minus, crate::text::less_opaque()))
+        .child(div().w(px(46.)).flex_shrink_0().flex().justify_center().child(format!("{} %", chosen.opacity)))
+        .child(step(6, by, IconName::Plus, crate::text::more_opaque()))
+        .child(rule())
+        .child(button(7, shown.cropping, crate::text::crop_piece(), BarAction::CropPiece).child(icon(IconName::Crop)))
+        .child(button(8, false, crate::text::keep_in_buffer(), BarAction::SaveToBuffer).child(icon(IconName::ImageDown)));
+    Some(strip)
+}
+
+/// The buffer's panel beside the annotation bar: its pictures, newest first, each to be inserted by a click or removed.
+fn buffer_panel(a: &Annot, m: &Monitor, monitors: &[Monitor], cx: &App) -> Option<(Stateful<Div>, Bounds<Pixels>)> {
+    a.panel.filter(|p| *p == Options::Buffer)?;
+    if monitors.get(plan::notice_monitor(&a.bar, monitors))?.rect != m.rect {
+        return None;
+    }
+    let (x, y, ..) = geom::to_local(m, plan::panel_rect(&a.bar, m, Options::Buffer.size()));
+    let place = Bounds::new(point(px(x), px(y)), gpui_kit::size(px(plan::BUFFER_PANEL_W), px(plan::BUFFER_PANEL_H)));
+    let (theme, _) = super::bar::look_of(cx);
+    let c = super::bar::Colors::of(&theme);
+    let shelf = &a.shelf;
+    let head = match shelf.error {
+        Some(e) => div().text_color(theme.palette.danger).font_weight(FontWeight::SEMIBOLD).child(crate::text::buffer_error(e)),
+        None => div().text_color(c.secondary).child(crate::text::buffer_title()),
+    };
+    let thumbs = shelf.entries.iter().enumerate().map(|(i, kept)| {
+        let (id, accent, hover) = (kept.id, c.accent, c.hover);
+        // (never larger than the picture itself)
+        let fit = (plan::THUMB_W / kept.thumb_size.0 as f32).min(plan::THUMB_H / kept.thumb_size.1 as f32).min(1.0 / plan::scale_of(m));
+        let tip = format!("{} × {}", kept.size.0, kept.size.1);
+        let remove = div()
+            .id(("buffer-remove", i))
+            .absolute()
+            .top(px(2.))
+            .right(px(2.))
+            .size(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(Hsla { a: 1.0, ..theme.palette.card_bg })
+            .border_1()
+            .border_color(c.separator)
+            .cursor_pointer()
+            .invisible()
+            .group_hover(SharedString::from(format!("buffer-{i}")), |s| s.visible())
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::text::remove_from_buffer()).build(w, cx))
+            .child(Icon::new(IconName::X).size(px(11.)))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                cx.defer(move |cx| super::annot_do(BarAction::BufferRemove(id), cx));
+            });
+        div()
+            .id(("buffer", i))
+            .group(SharedString::from(format!("buffer-{i}")))
+            .relative()
+            .w(px(104.))
+            .h(px(74.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .bg(hover)
+            .border_2()
+            .border_color(if shelf.newest == Some(id) { accent } else { hsla(0., 0., 0., 0.) })
+            .cursor_pointer()
+            .hover(move |s| s.border_color(accent))
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(img(kept.thumb.clone()).w(px(kept.thumb_size.0 as f32 * fit)).h(px(kept.thumb_size.1 as f32 * fit)))
+            .child(remove)
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                cx.defer(move |cx| super::annot_do(BarAction::BufferInsert(id), cx));
+            })
+    });
+    let body = if shelf.entries.is_empty() {
+        // (nothing is said before the folder has been read)
+        div().flex_1().flex().items_center().justify_center().text_color(c.secondary).when(shelf.seq > 0, |d| d.child(crate::text::buffer_empty()))
+    } else {
+        div().flex().flex_wrap().gap(px(8.)).children(thumbs)
+    };
+    let panel = div()
+        .id("buffer-panel")
+        .absolute()
+        .left(place.origin.x)
+        .top(place.origin.y)
+        .w(place.size.width)
+        .h(place.size.height)
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .p(px(10.))
+        .rounded(px(10.))
+        .bg(Hsla { a: 1.0, ..theme.palette.card_bg })
+        .text_color(c.text)
+        .text_size(px(12.))
+        .shadow_md()
+        .cursor_default()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(head.h(px(20.)).flex_shrink_0())
+        .child(body);
+    Some((panel, place))
 }
 
 /// The card of font and size beside that strip.

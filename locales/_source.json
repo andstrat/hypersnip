@@ -1512,6 +1512,108 @@
   "en": "Bullet list"
  },
  {
+  "id": "0b2122c0",
+  "key": "Save to buffer (Shift+K)",
+  "tr": "Save to buffer (Shift+K)",
+  "en": "Save to buffer (Shift+K)"
+ },
+ {
+  "id": "03a15a5e",
+  "key": "Insert from buffer (K)",
+  "tr": "Insert from buffer (K)",
+  "en": "Insert from buffer (K)"
+ },
+ {
+  "id": "86306041",
+  "key": "Buffer: click a picture to insert it",
+  "tr": "Buffer: click a picture to insert it",
+  "en": "Buffer: click a picture to insert it"
+ },
+ {
+  "id": "524ebd4b",
+  "key": "The buffer is empty. Press Shift+K to keep the snip, a marked area or a piece.",
+  "tr": "The buffer is empty. Press Shift+K to keep the snip, a marked area or a piece.",
+  "en": "The buffer is empty. Press Shift+K to keep the snip, a marked area or a piece."
+ },
+ {
+  "id": "81bac537",
+  "key": "Remove from buffer",
+  "tr": "Remove from buffer",
+  "en": "Remove from buffer"
+ },
+ {
+  "id": "72dcd4b6",
+  "key": "Crop the picture",
+  "tr": "Crop the picture",
+  "en": "Crop the picture"
+ },
+ {
+  "id": "ecda86ab",
+  "key": "Keep in buffer",
+  "tr": "Keep in buffer",
+  "en": "Keep in buffer"
+ },
+ {
+  "id": "03338aec",
+  "key": "The picture could not be saved",
+  "tr": "The picture could not be saved",
+  "en": "The picture could not be saved"
+ },
+ {
+  "id": "66cc56bd",
+  "key": "The picture could not be read",
+  "tr": "The picture could not be read",
+  "en": "The picture could not be read"
+ },
+ {
+  "id": "26f46a83",
+  "key": "The picture could not be removed",
+  "tr": "The picture could not be removed",
+  "en": "The picture could not be removed"
+ },
+ {
+  "id": "2990d1fc",
+  "key": "No border",
+  "tr": "No border",
+  "en": "No border"
+ },
+ {
+  "id": "5f64f752",
+  "key": "Solid border",
+  "tr": "Solid border",
+  "en": "Solid border"
+ },
+ {
+  "id": "de18e51a",
+  "key": "Dashed border",
+  "tr": "Dashed border",
+  "en": "Dashed border"
+ },
+ {
+  "id": "81d4db61",
+  "key": "Dotted border",
+  "tr": "Dotted border",
+  "en": "Dotted border"
+ },
+ {
+  "id": "322f0f40",
+  "key": "Drop shadow",
+  "tr": "Drop shadow",
+  "en": "Drop shadow"
+ },
+ {
+  "id": "40a7085b",
+  "key": "Less opaque",
+  "tr": "Less opaque",
+  "en": "Less opaque"
+ },
+ {
+  "id": "3b516c43",
+  "key": "More opaque",
+  "tr": "More opaque",
+  "en": "More opaque"
+ },
+ {
   "id": "45599092",
   "key": "Thin",
   "tr": "Thin",

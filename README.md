@@ -74,6 +74,17 @@ are planned. It can already record short GIF clips (described below); longer rec
   The arrow keys move the chosen area or piece by a
   pixel (Shift: ten), and while the cut-out tool is on, a loupe beside the pointer shows where exactly the edges go. Before there is
   an area, and while one is being dragged out, the arrow keys move the pointer by a picture pixel.
+  A piece (cut out here, or inserted from the buffer) is moved by dragging it and resized by its corners, keeping its shape;
+  resizing it down and up again loses nothing. Crop in the strip shows the whole picture faded and
+  marks the edges: drag a side or a corner to trim or bring back, or drag inside to slide the picture under the frame; Enter,
+  Esc or a click outside ends it. A small strip at the selected piece gives it a border (solid, dashed or dotted,
+  in the bar's colour and size), a drop shadow and an opacity of 10 to 100 %. All are off until chosen, and a choice also
+  applies to the pieces that follow in this snip.
+  The buffer keeps pictures for later snips. Save to buffer (Shift+K) keeps the marked area, else the selected piece, else
+  the whole snip, as it looks on screen; Insert from buffer (K) shows the pictures, and a click puts one on the snip, shrunk
+  if it would not leave a tenth of the snip free on every side. The last 10 are kept, each can be removed, and nothing is
+  stored unless you save it. They are PNG files in `%LOCALAPPDATA%\hypersnip\buffer` on this computer only: screenshots
+  stay on disk until removed or pushed out by newer ones. Censored areas are saved censored.
   The magnifying glass (G) puts an enlarged disc of what is under it into the picture. For detail work the wheel (or Ctrl+Plus /
   Ctrl+Minus) zooms into the snip, the middle button (or a drag with the select tool) moves the view, Ctrl+0 goes back.
   The picture is drawn at the capture's real pixels. The overlay never takes the foreground, so the keys come from a keyboard hook

@@ -28,7 +28,7 @@ use crate::annot::model::{CODE_GROUND, PtF};
 use crate::annot::gesture::Gesture;
 use crate::annot::line::{self, Choice, Drawn, Head, LabelChoice, LabelLook, Look, Place, Placed, Pieces, Route, Shape, Side};
 use crate::annot::raster;
-use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Grip, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, SPOTLIGHT_DIM, Tool, handle_points};
+use crate::annot::model::{self, CensorMode, Color, Doc, FRect, Grip, Handle, Item, Kind, Link, MARKER_ALPHA, MARKER_FACTOR, PieceLook, SPOTLIGHT_DIM, Shown, Tool, handle_points};
 use crate::rect::Rect;
 use crate::snip::frame::{Frame, Part, crop_parts};
 use crate::snip::geom::Monitor;
@@ -99,6 +99,43 @@ pub enum Options {
     Shapes,
     /// Font and size of a line's text, beside the strip at that text.
     Text,
+    /// The pictures kept for later.
+    Buffer,
+}
+
+/// The buffer as this session last listed it.
+#[derive(Default)]
+pub struct Shelf {
+    pub entries: Vec<Kept>,
+    pub error: Option<ShelfError>,
+    /// The picture saved last, marked in the panel.
+    pub newest: Option<u64>,
+    /// Which listing this is: one that comes back late is not put over a newer one. 0: not listed yet.
+    pub seq: u64,
+}
+
+/// A picture of the buffer as the panel shows it.
+pub struct Kept {
+    pub id: u64,
+    /// The saved picture's size, and its thumbnail with the thumbnail's.
+    pub size: (u32, u32),
+    pub thumb: Arc<RenderImage>,
+    pub thumb_size: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfError {
+    Save,
+    Read,
+    Remove,
+}
+
+/// The strip at the selected piece: what it shows and where it stands (screen pixels).
+pub struct PieceStrip {
+    pub monitor: Rect,
+    pub strip: Rect,
+    pub look: PieceLook,
+    pub cropping: bool,
 }
 
 impl Options {
@@ -110,6 +147,7 @@ impl Options {
             // (its buttons may be smaller on a small monitor, see `plan::picker_rect`)
             Options::Shapes => plan::picker_size(plan::PICKER_BUTTON as f32),
             Options::Text => (plan::TEXT_CARD_W, plan::TEXT_CARD_H),
+            Options::Buffer => (plan::BUFFER_PANEL_W, plan::BUFFER_PANEL_H),
         }
     }
 }
@@ -122,6 +160,20 @@ struct BoxKey {
     color: Color,
     width: f32,
 }
+
+/// What a resized or formatted piece's picture is made of: all of the item but where it is, so that dragging draws nothing anew.
+#[derive(Clone, Copy, PartialEq)]
+struct PieceKey {
+    bitmap: u64,
+    size: (u32, u32),
+    shown: Shown,
+    look: PieceLook,
+    color: Color,
+    width: f32,
+}
+
+/// Such a picture, what it is of, and where its top-left lies from the piece's.
+type PieceImage = (PieceKey, Arc<RenderImage>, (i32, i32));
 
 /// A rectangle's picture without its text.
 struct Ground {
@@ -165,8 +217,11 @@ pub struct Annot {
     /// Where the annotation bar stands (it stays there when the snip is resized), and which options are open beside it.
     pub(super) bar: Rect,
     pub(super) panel: Option<Options>,
+    pub(super) shelf: Shelf,
     /// The pictures of the see-through rectangles, by item: made as they are drawn, so that a draft or a dragged one is never stale.
     boxes: RefCell<HashMap<u32, (BoxKey, Arc<RenderImage>)>>,
+    /// The pictures of the resized and formatted pieces, by item.
+    formatted: RefCell<HashMap<u32, PieceImage>>,
     /// The pictures of the lines' texts, by item.
     labels: RefCell<HashMap<u32, (LabelKey, Arc<RenderImage>)>>,
     /// Those of them that were replaced, until they are let go of with the others.
@@ -181,7 +236,7 @@ pub struct Annot {
 
 impl Annot {
     pub fn new(sel: Rect, limit: Rect, unit: f32) -> Annot {
-        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new(), retired: Vec::new(), boxes: RefCell::default(), labels: RefCell::default(), replaced: RefCell::default(), ground: RefCell::default(), zoom: 1.0, focus: (0.0, 0.0), zoomed_sel: sel, pan: None, bar: Rect::default(), panel: None, stepped: None, under: None }
+        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new(), images: HashMap::new(), retired: Vec::new(), boxes: RefCell::default(), formatted: RefCell::default(), labels: RefCell::default(), replaced: RefCell::default(), ground: RefCell::default(), zoom: 1.0, focus: (0.0, 0.0), zoomed_sel: sel, pan: None, bar: Rect::default(), panel: None, shelf: Shelf::default(), stepped: None, under: None }
     }
 
     /// The bytes of a censor's preview.
@@ -271,6 +326,7 @@ impl Annot {
         self.gesture.abort(&mut self.doc);
         self.doc.tool = t;
         self.doc.area = None;
+        self.doc.crop = None;
         self.panel = None;
         // (a drawing tool starts afresh: the colour and size it is given must not recolour the item last drawn)
         if t != Tool::Select {
@@ -321,6 +377,47 @@ impl Annot {
         Some((image, place))
     }
 
+    /// The picture of a resized or formatted piece, the file's own, and where it lies (picture pixels). `None` for one that is as
+    /// it was taken: that is its bitmap.
+    fn piece_image(&self, it: &Item) -> Option<(Arc<RenderImage>, FRect)> {
+        let Kind::Piece { at, size, shown, bitmap, look, .. } = &it.kind else { return None };
+        if it.kind.untouched() {
+            return None;
+        }
+        let key = PieceKey { bitmap: bitmap.id, size: *size, shown: *shown, look: *look, color: it.color, width: it.width };
+        let place = |image: &Arc<RenderImage>, off: (i32, i32)| {
+            let (l, t, s) = (at.0 + off.0 as f32, at.1 + off.1 as f32, image.size(0));
+            (image.clone(), FRect { l, t, r: l + i32::from(s.width) as f32, b: t + i32::from(s.height) as f32 })
+        };
+        if let Some((k, image, off)) = self.formatted.borrow().get(&it.id) {
+            if *k == key {
+                return Some(place(image, *off));
+            }
+            // (a large piece takes a good part of a second to draw: while its corner is dragged the picture it had is stretched,
+            // and drawn anew when the button comes up)
+            if self.gesture.resizing_piece() == Some(it.id) {
+                // (a picture stretched over another crop would show the wrong pixels: the bitmap is shown, clipped)
+                if k.shown != *shown {
+                    return None;
+                }
+                let (sx, sy) = (size.0 as f32 / k.size.0 as f32, size.1 as f32 / k.size.1 as f32);
+                let (l, t, s) = (at.0 + off.0 as f32 * sx, at.1 + off.1 as f32 * sy, image.size(0));
+                return Some((image.clone(), FRect { l, t, r: l + i32::from(s.width) as f32 * sx, b: t + i32::from(s.height) as f32 * sy }));
+            }
+        }
+        // (one not drawn yet is its bitmap, stretched, until then)
+        if self.gesture.resizing_piece() == Some(it.id) {
+            return None;
+        }
+        let (picture, off) = raster::piece_picture(it)?;
+        let image = image_of(picture, look.opacity)?;
+        let shown = place(&image, off);
+        if let Some((_, old, _)) = self.formatted.borrow_mut().insert(it.id, (key, image, off)) {
+            self.replaced.borrow_mut().push(old);
+        }
+        Some(shown)
+    }
+
     /// The picture of a line's text, and where it lies (picture pixels).
     fn label_image(&self, it: &Item, s: &Shape) -> Option<(Arc<RenderImage>, FRect)> {
         let (at, (w, h)) = raster::line_place(s, it.width);
@@ -359,6 +456,44 @@ impl Annot {
         let strip = plan::strip_rect(&text, m, &bar, plan::TEXT_STRIP_W);
         let card = plan::card_rect(&strip, m, &bar, Options::Text.size());
         Some(LabelStrip { monitor: m.rect, strip, card, look, placed })
+    }
+
+    /// The buffer was listed again: the old thumbnails are let go of.
+    pub fn restock(&mut self, seq: u64, entries: Vec<Kept>) {
+        if seq < self.shelf.seq {
+            self.retired.extend(entries.into_iter().map(|k| k.thumb));
+            return;
+        }
+        self.shelf.seq = seq;
+        self.retired.extend(std::mem::replace(&mut self.shelf.entries, entries).into_iter().map(|k| k.thumb));
+    }
+
+    /// Ends crop mode; whether there was one.
+    pub fn leave_crop(&mut self) -> bool {
+        if self.doc.cropping().is_none() {
+            return false;
+        }
+        self.gesture.abort(&mut self.doc);
+        self.doc.crop = None;
+        true
+    }
+
+    /// The strip at the selected piece: none while dragging, with a panel of the bar open, or while typing.
+    pub fn piece_strip(&self, monitors: &[Monitor]) -> Option<PieceStrip> {
+        if self.gesture.active() || self.doc.editing().is_some() || self.panel.is_some() {
+            return None;
+        }
+        let (id, look) = self.doc.piece_shown()?;
+        let bounds = self.doc.item(id)?.bounds();
+        let (l, t) = self.to_screen((bounds.l, bounds.t));
+        let (r, b) = self.to_screen((bounds.r, bounds.b));
+        let (x, y) = (((l + r) / 2.0).round() as i32, ((t + b) / 2.0).round() as i32);
+        let bar_on = monitors.get(plan::notice_monitor(&self.doc.sel, monitors))?;
+        let m = monitors.iter().find(|m| m.rect.contains(x, y)).unwrap_or(bar_on);
+        let half = (plan::PIECE_STRIP_W * plan::scale_of(m) / 2.0).round() as i32;
+        // (above the piece, else below it, its middle at the piece's)
+        let piece = Rect::new(x - half, t.floor() as i32, x + half, b.ceil() as i32);
+        Some(PieceStrip { monitor: m.rect, strip: plan::strip_rect(&piece, m, &self.bar, plan::PIECE_STRIP_W), look, cropping: self.doc.cropping() == Some(id) })
     }
 
     /// The pixels of the file for `key`, whose place is the picture's own.
@@ -401,6 +536,13 @@ impl Annot {
         if self.boxes.get_mut().is_empty() {
             *self.ground.get_mut() = None;
         }
+        self.formatted.get_mut().retain(|id, (_, image, _)| {
+            let wanted = doc.items.iter().any(|i| i.id == *id && matches!(i.kind, Kind::Piece { .. }));
+            if !wanted {
+                replaced.push(image.clone());
+            }
+            wanted
+        });
         self.labels.get_mut().retain(|id, (_, image)| {
             let wanted = doc.items.iter().any(|i| i.id == *id && matches!(&i.kind, Kind::Arrow(s) | Kind::Line(s) if s.label.has_text()));
             if !wanted {
@@ -551,6 +693,8 @@ struct Paintable {
     fill: Option<FRect>,
     /// The selected item, and what it can be dragged by.
     selected: Option<(Item, Vec<(Grip, PtF)>)>,
+    /// It is a piece in crop mode: its handles are crop marks.
+    cropping: bool,
     /// The boxes of call-outs without a border that are selected or being drawn: their edge is shown, and is not in the picture.
     edges: Vec<Vec<PtF>>,
     accent: Hsla,
@@ -572,7 +716,7 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
     };
     let typed = doc.editing().filter(|id| Some(*id) != doc.selected);
     let edges = [doc.selected, typed].into_iter().flatten().filter_map(|id| doc.item(id)).chain(doc.draft.iter()).filter_map(bare).collect();
-    let top = Paintable { edges, v, clip, sel: doc.sel, crop: doc.crop_draft, area: doc.area, fill: doc.fill_draft, selected: doc.selected.and_then(|id| doc.item(id)).map(|it| (it.clone(), doc.grips_of(it))), accent, unit: doc.reach_unit() };
+    let top = Paintable { edges, v, clip, sel: doc.sel, crop: doc.crop_draft, area: doc.area, fill: doc.fill_draft, selected: doc.selected.and_then(|id| doc.item(id)).map(|it| (it.clone(), doc.grips_of(it))), cropping: doc.cropping().is_some(), accent, unit: doc.reach_unit() };
     // the clipped space: children are placed in WINDOW coordinates, the clip moves them back
     let mut inner = div().absolute().left(px(-sx)).top(px(-sy)).w(px(win_w)).h(px(win_h));
     let canvas_of = |f: Painter| canvas(|_, _, _| (), move |_, _, window, cx| f(window, cx)).absolute().left_0().top_0().w(px(win_w)).h(px(win_h));
@@ -584,6 +728,18 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
     for source in sources.into_iter().flatten() {
         inner = inner.child(picture(&source.image, FRect::of(source.rect)));
     }
+
+    // `image` placed as `all`, of which only `cut` shows
+    let clipped = |image: &Arc<RenderImage>, all: FRect, cut: FRect| {
+        let (all, cut) = (lrect(&v, all), lrect(&v, cut));
+        let whole = img(image.clone()).absolute().left(all.origin.x - cut.origin.x).top(all.origin.y - cut.origin.y).w(all.size.width).h(all.size.height).object_fit(ObjectFit::Fill);
+        div().absolute().left(cut.origin.x).top(cut.origin.y).w(cut.size.width).h(cut.size.height).overflow_hidden().child(whole)
+    };
+    // where the whole bitmap of a piece would lie, its shown part being at `r`
+    let uncropped = |r: FRect, scale: f32, shown: Shown, bitmap: &model::Bitmap| {
+        let (l, t) = (r.l - shown.x as f32 * scale, r.t - shown.y as f32 * scale);
+        FRect { l, t, r: l + bitmap.w as f32 * scale, b: t + bitmap.h as f32 * scale }
+    };
 
     let order = model::paint_order(doc.items.iter().chain(doc.draft.iter()));
     let holes: Vec<FRect> = order.iter().filter_map(|i| if let Kind::Spotlight(r) = &i.kind { Some(*r) } else { None }).collect();
@@ -628,10 +784,39 @@ pub fn layer(a: &Annot, v: View, clip: Bounds<Pixels>, win_w: f32, win_h: f32, a
             flush!();
         }
         match &it.kind {
-            Kind::Piece { at, bitmap } | Kind::Recolour { at, bitmap } => {
+            Kind::Piece { bitmap, .. } | Kind::Recolour { bitmap, .. } => {
                 flush!();
-                if let Some(image) = a.images.get(&bitmap.id) {
-                    inner = inner.child(picture(image, FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 }));
+                // (in crop mode the hidden part of the picture lies faded around the frame; on the screen only)
+                if doc.cropping() == Some(it.id)
+                    && let Kind::Piece { scale, shown, .. } = &it.kind
+                    && let Some(image) = a.images.get(&bitmap.id)
+                {
+                    let r = it.picture_rect();
+                    let all = uncropped(r, *scale, *shown, bitmap);
+                    for part in model::subtract_rects(all, &[r]) {
+                        inner = inner.child(clipped(image, all, part).opacity(0.35));
+                    }
+                }
+                if let Some((image, place)) = a.piece_image(it) {
+                    inner = inner.child(picture(&image, place));
+                } else if let Some(image) = a.images.get(&bitmap.id) {
+                    match &it.kind {
+                        // (a piece not drawn yet, while it is dragged: its whole bitmap at its scale, cut off at its edges)
+                        Kind::Piece { scale, shown, look, .. } if !it.kind.untouched() => {
+                            let r = it.picture_rect();
+                            let faded = f32::from(look.opacity) / 100.0;
+                            inner = inner.child(clipped(image, uncropped(r, *scale, *shown, bitmap), r).opacity(faded));
+                            // (the border goes with the edges; the shadow comes back with the drawn picture)
+                            if let Some(dash) = look.border {
+                                let (color, width) = (it.color, it.width);
+                                let mut frame = Boxed::new(r.inflate(width / 2.0));
+                                frame.look.dash = dash;
+                                let border = canvas_of(Box::new(move |window, _| paint_box(window, &v, &frame, color, width)));
+                                inner = inner.child(div().absolute().size_full().opacity(faded).child(border));
+                            }
+                        }
+                        _ => inner = inner.child(picture(image, it.picture_rect())),
+                    }
                 }
             }
             Kind::Censor { .. } | Kind::Lens { .. } => match a.patches.get(&it.id) {
@@ -741,6 +926,18 @@ pub fn box_choice_picture(look: BoxLook, color: Color) -> impl IntoElement {
         paint_box(window, &v, &boxed, color, WIDTH);
     };
     canvas(|_, _, _| (), paint).w(px(SMALL_LINE.0)).h(px(SMALL_LINE.1)).flex_shrink_0()
+}
+
+/// A piece's border in this style, as a small framed box: narrow enough to stand apart in a button of the strip at a piece.
+pub fn border_picture(dash: crate::annot::line::Dash, color: Color) -> impl IntoElement {
+    const SIZE: (f32, f32) = (18.0, 14.0);
+    let paint = move |b: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+        let v = View { left: -f32::from(b.origin.x), top: -f32::from(b.origin.y), scale: 1.0 };
+        let mut boxed = Boxed::new(FRect { l: 1.0, t: 1.0, r: SIZE.0 - 1.0, b: SIZE.1 - 1.0 });
+        boxed.look.dash = dash;
+        paint_box(window, &v, &boxed, color, 1.3);
+    };
+    canvas(|_, _, _| (), paint).w(px(SIZE.0)).h(px(SIZE.1)).flex_shrink_0()
 }
 
 /// A shape as the picker draws it, in a square of `size` logical px.
@@ -1039,6 +1236,15 @@ fn paint_ops(ops: &[Op], v: View, sel: Rect, clip: Bounds<Pixels>, accent: Hsla,
 }
 
 /// What lies over every item: the snip's outline, the crop and area rectangles and the selected item's frame.
+/// A crop handle, unlike the square resize ones: a dark bracket in a corner, a dark bar on a side, edged white to be seen on
+/// anything.
+fn paint_crop_mark(window: &mut Window, at: Point<Pixels>, h: Handle) {
+    for r in model::crop_mark(h) {
+        let bounds = Bounds::new(point(at.x + px(r.l), at.y + px(r.t)), size(px(r.width()), px(r.height())));
+        window.paint_quad(quad(bounds, px(1.), hsla(0., 0., 0.1, 1.), px(1.), hsla(0., 0., 1., 1.), BorderStyle::Solid));
+    }
+}
+
 fn paint_top(f: &Paintable, window: &mut Window) {
     let v = f.v;
     let sel = FRect::of(f.sel);
@@ -1078,12 +1284,18 @@ fn paint_top(f: &Paintable, window: &mut Window) {
                         }
                     }
                 }
-                _ => window.paint_quad(outline(lrect(&v, it.bounds().inflate(3.0 * f.unit)), f.accent, BorderStyle::Dashed)),
+                _ => window.paint_quad(outline(lrect(&v, it.picture_rect().inflate(3.0 * f.unit)), f.accent, BorderStyle::Dashed)),
             }
             let upright = matches!(&it.kind, Kind::Arrow(s) | Kind::Line(s) if s.across());
             for &(grip, p) in grips {
                 let at = lp(&v, p);
                 let white = hsla(0., 0., 1., 1.);
+                if f.cropping
+                    && let Grip::Edge(h) = grip
+                {
+                    paint_crop_mark(window, at, h);
+                    continue;
+                }
                 // (half its width and height, its corners, what it is filled with and its edge)
                 let (w, h, round, ground, edge, line) = match grip {
                     Grip::Bend(_) => (5.5, 5.5, 5.5, white, 2.0, f.accent),
@@ -1331,7 +1543,7 @@ mod tests {
     // (explicit names: a glob would bring in the toolkit's `test` attribute)
     use std::sync::Arc;
 
-    use super::{Annot, CensorMode, FRect, Kind, Rect, Source};
+    use super::{Annot, CensorMode, FRect, Kind, Monitor, Rect, Source};
     use crate::annot::model::{Color, Tool};
     use crate::snip::frame::Frame;
 
@@ -1465,6 +1677,31 @@ mod tests {
         a.doc.type_text("place order");
         a.doc.finish_edit();
         id
+    }
+
+    #[test]
+    fn the_strip_of_a_piece_stands_above_it_else_below_and_is_gone_while_dragging_or_with_a_panel_open() {
+        let monitors = [Monitor { rect: Rect::new(0, 0, 1920, 1080), scale: 1.0 }];
+        let mut a = Annot::new(Rect::new(0, 0, 1920, 900), monitors[0].rect, 1.0);
+        a.bar = Rect::new(600, 912, 1370, 1000);
+        assert!(a.piece_strip(&monitors).is_none());
+        a.insert(Frame::filled(200, 100, [9, 9, 9, 255]));
+        let piece = a.doc.items[0].picture_rect();
+        let shown = a.piece_strip(&monitors).expect("a selected piece");
+        assert!(shown.strip.bottom <= piece.t as i32 && shown.strip.intersect(&a.bar).is_empty(), "above: {:?}", shown.strip);
+        // at the top of the screen there is no room above
+        a.doc.nudge((0.0, -2000.0));
+        let piece = a.doc.items[0].picture_rect();
+        let below = a.piece_strip(&monitors).unwrap().strip;
+        assert!(below.top >= piece.b as i32, "below: {below:?}");
+        a.panel = Some(super::Options::Buffer);
+        assert!(a.piece_strip(&monitors).is_none());
+        assert!(a.escape() && a.panel.is_none() && a.doc.selected.is_some(), "the panel alone");
+        let middle = ((piece.l + piece.r) / 2.0, (piece.t + piece.b) / 2.0);
+        a.gesture.press(&mut a.doc, middle, false);
+        assert!(a.piece_strip(&monitors).is_none(), "while the button is down");
+        a.gesture.released(&mut a.doc, middle, false);
+        assert!(a.escape() && a.piece_strip(&monitors).is_none());
     }
 
     #[test]
