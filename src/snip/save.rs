@@ -4,6 +4,8 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::settings::Project;
+
 /// A wall-clock time to the second, as the name carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalTime {
@@ -13,6 +15,30 @@ pub struct LocalTime {
     pub hour: u16,
     pub minute: u16,
     pub second: u16,
+}
+
+/// Why a file was not saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    /// The folder of the active project is not there.
+    ProjectMissing(Project),
+    /// Anything else, in words for the log.
+    Failed(String),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::ProjectMissing(p) => write!(f, "the folder of the project {:?} is missing: {}", p.name, p.folder),
+            SaveError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<std::io::Error> for SaveError {
+    fn from(e: std::io::Error) -> SaveError {
+        SaveError::Failed(e.to_string())
+    }
 }
 
 /// The file's name: `<stem> YYYY-MM-DD HHmmss.<ext>`, for 13 November 2026 at 02:15:30, the stem "Screen snip" and PNG:

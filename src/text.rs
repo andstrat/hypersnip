@@ -8,6 +8,7 @@ use crate::annot::line::{Choice, Dash, End, Route, LabelChoice, Place, Side};
 use crate::annot::model::Layer;
 use crate::annot::model::{CensorMode, Tool};
 use crate::i18n::{fill, t};
+use crate::settings::{NameError, Project};
 
 // The toolbar
 pub fn mode_region() -> &'static str {
@@ -30,6 +31,51 @@ pub fn mode_screen_tip() -> &'static str {
 }
 pub fn close() -> &'static str {
     t!("Close")
+}
+
+// Projects, in the toolbar and in the settings window
+pub fn no_project() -> &'static str {
+    t!("No project")
+}
+pub fn project_tip(project: Option<&Project>) -> String {
+    match project {
+        Some(p) => fill(t!("Project: {project}"), &[("project", &p.name)]),
+        None => t!("Project: none, saved files go to the normal save folder").to_string(),
+    }
+}
+/// A missing folder in the list of projects.
+pub fn missing(folder: &str) -> String {
+    fill(t!("Missing: {folder}"), &[("folder", folder)])
+}
+pub fn projects() -> &'static str {
+    t!("Projects")
+}
+pub fn projects_hint() -> &'static str {
+    t!("Saved snips and GIFs go into the folder of the project chosen in the toolbar. A project does not turn on saving")
+}
+pub fn new_project() -> &'static str {
+    t!("Name of a new project")
+}
+pub fn add_project() -> &'static str {
+    t!("Choose folder and add")
+}
+pub fn choose_folder() -> &'static str {
+    t!("Choose another folder")
+}
+pub fn remove_project() -> &'static str {
+    t!("Remove the project; its files stay")
+}
+pub fn project_name_error(e: NameError, name: &str) -> String {
+    match e {
+        NameError::Empty => t!("Enter a name for the project").to_string(),
+        NameError::Taken => fill(t!("“{project}” is already used"), &[("project", name.trim())]),
+    }
+}
+pub fn project_added(name: &str) -> String {
+    fill(t!("“{project}” is added. Choose it in the toolbar to use it"), &[("project", name)])
+}
+pub fn project_removed(name: &str) -> String {
+    fill(t!("“{project}” is removed. Its folder and files are untouched"), &[("project", name)])
 }
 
 // The notice
@@ -64,6 +110,9 @@ pub fn save_failed() -> &'static str {
 }
 pub fn save() -> &'static str {
     t!("Save")
+}
+pub fn not_saved_missing(project: &Project) -> String {
+    fill(t!("Not saved, folder missing: {project} ({folder})"), &[("folder", &project.folder), ("project", &project.name)])
 }
 /// The start of a saved snip's name, in the interface's language.
 pub fn snip_name() -> &'static str {
@@ -274,6 +323,16 @@ pub fn gif_copied_and_saved() -> &'static str {
 }
 pub fn gif_saved() -> &'static str {
     t!("GIF saved")
+}
+pub fn gif_only_copied() -> &'static str {
+    t!("GIF copied, but not saved")
+}
+/// Neither saved nor copied: the temporary copy is all there is.
+pub fn gif_only_kept() -> &'static str {
+    t!("GIF not saved or copied")
+}
+pub fn folder_missing(project: &Project) -> String {
+    fill(t!("Folder missing: {project} ({folder})"), &[("folder", &project.folder), ("project", &project.name)])
 }
 pub fn gif_failed() -> &'static str {
     t!("The GIF could not be made")
@@ -675,8 +734,11 @@ pub fn redo() -> &'static str {
 pub fn copy() -> &'static str {
     t!("Copy (Ctrl+C)")
 }
-pub fn save_tip() -> &'static str {
-    t!("Copy and save (Ctrl+S)")
+pub fn save_tip(project: Option<&Project>) -> String {
+    match project {
+        Some(p) => fill(t!("Copy and save to “{project}” (Ctrl+S)"), &[("project", &p.name)]),
+        None => t!("Copy and save (Ctrl+S)").to_string(),
+    }
 }
 pub fn save_as_tip() -> &'static str {
     t!("Save to another folder…")

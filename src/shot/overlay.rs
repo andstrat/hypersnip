@@ -25,7 +25,7 @@ use crate::snip::geom::{self, Pt};
 use crate::snip::model::{self, Outcome};
 
 use super::annot_bar::BarAction;
-use super::{Ptr, State, annotate, loupe, plan};
+use super::{Ptr, State, annotate, loupe, plan, projects};
 
 /// How dark the dim is: black at this opacity over the frozen picture.
 const DIM: f32 = 0.5;
@@ -38,7 +38,7 @@ pub struct OverlayView {
     last: Option<Pt>,
     /// Where the pointer is over this overlay (window px), for the drawn cross; `None` while it is over another monitor.
     pointer: Option<Point<Pixels>>,
-    /// Where the line options are on this overlay (window px), while they are open here.
+    /// Where the options of the annotation bar or the list of projects are on this overlay (window px), while they are open here.
     panel: Option<Bounds<Pixels>>,
     _sub: Subscription,
 }
@@ -120,6 +120,13 @@ impl OverlayView {
     }
 
     fn pressed(&mut self, pos: Point<Pixels>, shift: bool, clicks: usize, cx: &mut Context<Self>) {
+        let closed = self.state.update(cx, |s, cx| {
+            cx.notify();
+            s.press_beside_projects()
+        });
+        if closed {
+            return;
+        }
         if self.annotating(cx) {
             let p = self.to_screen_f(pos, cx);
             super::annot_pointer(Ptr::Down, p, shift, clicks, cx);
@@ -134,6 +141,9 @@ impl OverlayView {
     }
 
     fn released(&mut self, pos: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+        if self.state.update(cx, |s, _| std::mem::take(&mut s.used_up)) {
+            return;
+        }
         if self.annotating(cx) {
             let p = self.to_screen_f(pos, cx);
             super::annot_pointer(Ptr::Up, p, shift, 1, cx);
@@ -158,6 +168,13 @@ impl OverlayView {
         if self.annotating(cx) {
             // (a right click is Escape: it ends the typing, then the selection, and only then the snip)
             cx.defer(|cx| super::annot_command(crate::annot::input::Command::Escape, cx));
+            return;
+        }
+        let closed = self.state.update(cx, |s, cx| {
+            cx.notify();
+            s.close_projects()
+        });
+        if closed {
             return;
         }
         self.state.update(cx, |s, _| {
@@ -237,7 +254,7 @@ impl Render for OverlayView {
         if wanted && !annotating && mode == model::Mode::Region && (dragging || self.pointer.is_some()) {
             let st = self.state.read(cx);
             if let Some(p) = st.model.pointer().filter(|p| m.rect.contains(p.0, p.1)) {
-                let bar = plan::toolbar_rect(&m, plan::toolbar_width(super::toolbar::labels_width(cx)));
+                let bar = plan::toolbar_rect(&m, plan::toolbar_width(super::toolbar::labels_width(cx), super::toolbar::has_projects(cx)));
                 root = root.children(loupe::element(&m, p, &st.sources, target.filter(|_| dragging), (w, h), bar, accent_colour));
             }
         }
@@ -279,14 +296,16 @@ impl Render for OverlayView {
         root = root.children(strip);
         root = root.children(label_strip_shown);
         root = root.children(piece_strip_shown);
-        let (panel, place) = panel.unzip();
+        let (panel, place) = panel.or_else(|| projects::element(&self.state, self.ix, cx)).unzip();
         if self.panel != place {
             self.panel = place;
-            let on_screen = self.state.read(cx).annot.as_ref().filter(|_| place.is_some()).and_then(|a| match a.panel? {
+            let st = self.state.read(cx);
+            let list = cx.try_global::<crate::settings::Settings>().filter(|_| place.is_some() && st.projects.is_some()).map(|s| projects::place(st, s, cx));
+            let on_screen = st.annot.as_ref().filter(|_| place.is_some()).and_then(|a| match a.panel? {
                 Options::Shapes => Some(plan::picker_rect(&a.bar, &m).0),
                 Options::Text => a.label_strip(self.state.read(cx).model.monitors()).map(|s| s.card),
                 options => Some(plan::panel_rect(&a.bar, &m, options.size())),
-            });
+            }).or(list);
             crate::snip::place::keep_pointer_over(super::hwnd_of(window), on_screen);
         }
         root = root.children(panel);

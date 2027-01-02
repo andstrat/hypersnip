@@ -40,6 +40,7 @@
 //! | `overlay.rs` | the window of one monitor |
 //! | `loupe.rs` | the pixels around the pointer, large, while a region is chosen |
 //! | `toolbar.rs` | Region / Window / Screen and the close button |
+//! | `projects.rs` | the list under the toolbar that chooses the project, whose folder saved files go to |
 //! | `notice.rs` | "Copied to the clipboard" and Save |
 //! | `bar.rs` | the glass and the fill the toolbar and the notice share |
 //! | `annotate.rs` | the annotation session of the overlay and how its shapes, text and handles are drawn |
@@ -57,6 +58,7 @@ mod overlay;
 mod pieces;
 mod pin;
 pub mod plan;
+mod projects;
 mod recording;
 mod toolbar;
 
@@ -113,6 +115,11 @@ pub struct State {
     pub annot: Option<Annot>,
     /// The toolbar's GIF switch: the chosen region is recorded instead of snipped (`recording.rs`). Off at every new snip.
     pub gif: bool,
+    /// The monitor the toolbar is on, and the list of projects under it while it is open (`projects.rs`).
+    pub toolbar_on: usize,
+    pub projects: Option<projects::ProjectList>,
+    /// The left button went down on the list of projects or closed it: its release is nothing to the picture.
+    pub used_up: bool,
 }
 
 impl State {
@@ -474,7 +481,7 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
     if let Some(p) = pointer {
         model.pointer_moved(p);
     }
-    let state = cx.new(|_| State { model, sources: sources.clone(), annot: None, gif: false });
+    let state = cx.new(|_| State { model, sources: sources.clone(), annot: None, gif: false, toolbar_on: on, projects: None, used_up: false });
 
     let mut overlays = Vec::new();
     let mut placed: Vec<(isize, Rect)> = Vec::new();
@@ -498,7 +505,7 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
     // the sources are held by the state and the views; this local copy is not needed any more
     drop(sources);
 
-    let bar = plan::toolbar_rect(&monitors[on], plan::toolbar_width(toolbar::labels_width(cx)));
+    let bar = plan::toolbar_rect(&monitors[on], plan::toolbar_width(toolbar::labels_width(cx), toolbar::has_projects(cx)));
     let (bx, by, bw, bh) = crate::win::monitors::logical_bounds(bar, monitors[on].scale);
     let toolbar_hwnd_and_handle = if chosen.is_some() {
         None
@@ -568,8 +575,9 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
                     for key in pressed {
                         match key {
                             Key::Escape => {
-                                cancel(cx);
-                                return false;
+                                if escape_choosing(cx) {
+                                    return false;
+                                }
                             }
                             Key::Tab => toggle_snap(cx),
                             // (counted as steps, below)
@@ -650,6 +658,21 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
     .detach();
 }
 
+/// Escape while the region is being chosen: closes the list of projects, else ends the snip (true).
+fn escape_choosing(cx: &mut App) -> bool {
+    let state = cx.try_global::<Session>().map(|s| s.state.clone());
+    let closed = state.is_some_and(|state| {
+        state.update(cx, |s, cx| {
+            cx.notify();
+            s.close_projects()
+        })
+    });
+    if !closed {
+        cancel(cx);
+    }
+    !closed
+}
+
 /// Tab: snapping to windows on or off.
 fn toggle_snap(cx: &mut App) {
     if let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) {
@@ -670,10 +693,10 @@ fn step_pointer(d: (i32, i32), cx: &mut App) {
     cx.defer(move |_| crate::win::pointer::move_to(to));
 }
 
-/// A left click sent into the overlay window that holds the screen point, as the system would: what is drawn over the picture gets
+/// A click sent into the overlay window that holds the screen point, as the system would: what is drawn over the picture gets
 /// it first.
 #[cfg(debug_assertions)]
-fn test_press(at: (i32, i32), cx: &mut App) {
+fn test_press(button: MouseButton, at: (i32, i32), cx: &mut App) {
     let Some(session) = cx.try_global::<Session>() else { return };
     let monitors = session.state.read(cx).model.monitors().to_vec();
     let Some((ix, m)) = monitors.iter().enumerate().find(|(_, m)| m.rect.contains(at.0, at.1)) else { return };
@@ -681,9 +704,9 @@ fn test_press(at: (i32, i32), cx: &mut App) {
     let position = point(px((at.0 - m.rect.left) as f32 / m.scale), px((at.1 - m.rect.top) as f32 / m.scale));
     // (after this update: the overlay's view must not be borrowed while its window handles the events)
     let _ = AnyWindowHandle::from(window).update(cx, |_, window, cx| {
-        let down = MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+        let down = MouseDownEvent { button, position, click_count: 1, ..Default::default() };
         window.dispatch_event(PlatformInput::MouseDown(down), cx);
-        let up = MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+        let up = MouseUpEvent { button, position, click_count: 1, ..Default::default() };
         window.dispatch_event(PlatformInput::MouseUp(up), cx);
     });
 }
@@ -728,7 +751,17 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
             annot_pointer(Ptr::Up, (at.0 as f32, at.1 as f32), false, 1, cx);
         }
         Step::Type(text) => annot_command(Command::Type(text), cx),
+        Step::Command(Command::Escape) if !is_annotating(cx) => {
+            escape_choosing(cx);
+        }
         Step::Command(c) => annot_command(c, cx),
+        Step::Projects => projects::toggle(&state, cx),
+        Step::Project(name) => projects::choose(&state, name, cx),
+        Step::Mode(mode) => state.update(cx, |s, cx| {
+            s.model.set_mode(mode);
+            s.close_projects();
+            cx.notify();
+        }),
         Step::Colour(c) => annot_do(BarAction::Colour(c), cx),
         Step::Size(ix) => annot_do(BarAction::Size(ix), cx),
         Step::Censor(m) => annot_do(BarAction::Censor(m), cx),
@@ -743,7 +776,8 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
         Step::Pin => annot_do(BarAction::Pin, cx),
         Step::Style(button) => annot_do(BarAction::Style(button), cx),
         Step::Background => annot_do(BarAction::ToggleBackground, cx),
-        Step::Press(at) => test_press(at, cx),
+        Step::Press(at) => test_press(MouseButton::Left, at, cx),
+        Step::RightPress(at) => test_press(MouseButton::Right, at, cx),
         Step::LineOptions => annot_do(BarAction::LineOptions, cx),
         Step::Line(choice) => annot_do(BarAction::Line(choice), cx),
         Step::BoxOptions => annot_do(BarAction::BoxOptions, cx),
@@ -875,6 +909,8 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
     if state.read(cx).annot.is_some() {
         return;
     }
+    // (F takes the screen with the list still open)
+    state.update(cx, |s, _| s.close_projects());
     // (the toolbar's GIF switch: the region is recorded; a recording that is on already keeps the region a snip)
     if !tools && state.read(cx).gif && !recording::active(cx) {
         recording::start(region, cx);
@@ -1768,7 +1804,7 @@ fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Opt
         if save_as && let Some(f) = &made.file {
             let default_name = crate::snip::save::file_name(&out.stem, f.ext, &crate::snip::save::local_time());
             if let Some(path) = crate::win::dialog::save_as(settings.save_as_initial_dir().as_deref(), &default_name, f.ext) {
-                let res = crate::snip::save::write_to_path(&path, &f.bytes).map_err(|e| e.to_string());
+                let res = crate::snip::save::write_to_path(&path, &f.bytes).map_err(crate::snip::save::SaveError::from);
                 if let Ok(ref saved_path) = res
                     && let Some(parent) = saved_path.parent().filter(|p| !p.as_os_str().is_empty())
                 {

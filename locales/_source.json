@@ -42,6 +42,30 @@
   "en": "Close"
  },
  {
+  "id": "2f529f2f",
+  "key": "No project",
+  "tr": "No project",
+  "en": "No project"
+ },
+ {
+  "id": "e0a109f1",
+  "key": "Project: {project}",
+  "tr": "Project: {project}",
+  "en": "Project: {project}"
+ },
+ {
+  "id": "32cf6d96",
+  "key": "Project: none, saved files go to the normal save folder",
+  "tr": "Project: none, saved files go to the normal save folder",
+  "en": "Project: none, saved files go to the normal save folder"
+ },
+ {
+  "id": "8a8ee1ad",
+  "key": "Missing: {folder}",
+  "tr": "Missing: {folder}",
+  "en": "Missing: {folder}"
+ },
+ {
   "id": "3e892b4d",
   "key": "Select",
   "tr": "Select",
@@ -1668,6 +1692,12 @@
   "en": "Copy and save (Ctrl+S)"
  },
  {
+  "id": "6d83f3ef",
+  "key": "Copy and save to “{project}” (Ctrl+S)",
+  "tr": "Copy and save to “{project}” (Ctrl+S)",
+  "en": "Copy and save to “{project}” (Ctrl+S)"
+ },
+ {
   "id": "fb2e638e",
   "key": "Save to another folder…",
   "tr": "Save to another folder…",
@@ -1810,6 +1840,12 @@
   "key": "Could not save the file",
   "tr": "Could not save the file",
   "en": "Could not save the file"
+ },
+ {
+  "id": "68d03a77",
+  "key": "Not saved, folder missing: {project} ({folder})",
+  "tr": "Not saved, folder missing: {project} ({folder})",
+  "en": "Not saved, folder missing: {project} ({folder})"
  },
  {
   "id": "4d2d5d68",
@@ -2058,6 +2094,66 @@
   "en": "{n} seconds"
  },
  {
+  "id": "64fda4d7",
+  "key": "Projects",
+  "tr": "Projects",
+  "en": "Projects"
+ },
+ {
+  "id": "acf6f858",
+  "key": "Saved snips and GIFs go into the folder of the project chosen in the toolbar. A project does not turn on saving",
+  "tr": "Saved snips and GIFs go into the folder of the project chosen in the toolbar. A project does not turn on saving",
+  "en": "Saved snips and GIFs go into the folder of the project chosen in the toolbar. A project does not turn on saving"
+ },
+ {
+  "id": "1a93c8f3",
+  "key": "Name of a new project",
+  "tr": "Name of a new project",
+  "en": "Name of a new project"
+ },
+ {
+  "id": "913e7e62",
+  "key": "Choose folder and add",
+  "tr": "Choose folder and add",
+  "en": "Choose folder and add"
+ },
+ {
+  "id": "1cb51129",
+  "key": "Choose another folder",
+  "tr": "Choose another folder",
+  "en": "Choose another folder"
+ },
+ {
+  "id": "7cc4fdce",
+  "key": "Remove the project; its files stay",
+  "tr": "Remove the project; its files stay",
+  "en": "Remove the project; its files stay"
+ },
+ {
+  "id": "c1ab8abc",
+  "key": "Enter a name for the project",
+  "tr": "Enter a name for the project",
+  "en": "Enter a name for the project"
+ },
+ {
+  "id": "08eca826",
+  "key": "“{project}” is already used",
+  "tr": "“{project}” is already used",
+  "en": "“{project}” is already used"
+ },
+ {
+  "id": "6b576cbf",
+  "key": "“{project}” is added. Choose it in the toolbar to use it",
+  "tr": "“{project}” is added. Choose it in the toolbar to use it",
+  "en": "“{project}” is added. Choose it in the toolbar to use it"
+ },
+ {
+  "id": "36da300a",
+  "key": "“{project}” is removed. Its folder and files are untouched",
+  "tr": "“{project}” is removed. Its folder and files are untouched",
+  "en": "“{project}” is removed. Its folder and files are untouched"
+ },
+ {
   "id": "658f3664",
   "key": "Copy",
   "tr": "Copy",
@@ -2116,6 +2212,24 @@
   "key": "The GIF could not be made",
   "tr": "The GIF could not be made",
   "en": "The GIF could not be made"
+ },
+ {
+  "id": "117c395c",
+  "key": "GIF copied, but not saved",
+  "tr": "GIF copied, but not saved",
+  "en": "GIF copied, but not saved"
+ },
+ {
+  "id": "b1d63448",
+  "key": "GIF not saved or copied",
+  "tr": "GIF not saved or copied",
+  "en": "GIF not saved or copied"
+ },
+ {
+  "id": "109badc3",
+  "key": "Folder missing: {project} ({folder})",
+  "tr": "Folder missing: {project} ({folder})",
+  "en": "Folder missing: {project} ({folder})"
  },
  {
   "id": "4b7f7705",

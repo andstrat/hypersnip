@@ -3,14 +3,16 @@
 //! steps the overlay carries out itself, one every 1.2 seconds after a first pause, through the same functions a key or a click calls:
 //!
 //! `point=X,Y` (the pointer moves there, virtual-screen pixels), `tab`, `full`, `take=L,T,R,B` (the region is taken as it is: no
-//! annotating), `select=L,T,R,B` (the region is chosen and the annotation phase begins, as a drag does), `cancel`, `wait` (nothing), `gif` (the GIF switch: a `select` then records).
+//! annotating), `select=L,T,R,B` (the region is chosen and the annotation phase begins, as a drag does), `cancel`, `wait` (nothing), `gif` (the GIF switch: a `select` then records),
+//! `mode=region|window|screen` (the toolbar's mode buttons), `projects` (its project button: opens the list, or closes it),
+//! `project=NAME` (chosen in the list; without a name "No project").
 //! Once annotating: `tool=arrow|line|rect|ellipse|text|pencil|marker|number|censor|lens|eraser|spotlight|crop|picker|select|area|fill`, `drag=X1,Y1,X2,Y2`
 //! (a press, a move and a release; a fifth number 1 holds Shift), `click=X,Y`, `type=TEXT` (typed into the text being edited),
 //! `colour=R,G,B`, `size=0|1|2`, `censor=pixelate|blur|solid`, and the keys by name: `undo`, `redo`, `delete`, `esc`, `enter`
 //! (the default action), `finish` (ends the typing), `backspace`, `newline`, `copy`, `save`, `copy_piece`, `cut`, `paste`, `text_copy`, `text_cut`, `text_paste`, `select_all`, `nudge=DX,DY`, `zoom=X,Y,N` (the wheel),
 //! `caret=left|right|wordleft|wordright|up|down|home|end|start|finish` (with `,shift` to select), `style=bold|italic|strike|code|h1|h2|h3|bullet`,
 //! `background` (the bar's switch), `press=X,Y` (a left click sent through the overlay window itself, so that what lies over the
-//! picture, the style strip, gets it), `state` (writes the typed text, the selection, the box and the lit buttons to the log),
+//! picture, the style strip, gets it), `right=X,Y` (the same with the right button), `state` (writes the typed text, the selection, the box and the lit buttons to the log),
 //! `line_options` (the bar's button), `route=straight|elbow|curved`, `dash=solid|dashed|dotted`,
 //! `start=` and `end=none|arrow|open|triangle|diamond|hollow_diamond|circle|bar` (the line options),
 //! `box_options` (the bar's button of the rectangle options), `border=solid|dashed|dotted`, `corners=none|small|large`,
@@ -40,6 +42,7 @@ use crate::annot::markup::{Button, LineKind, Mark};
 use crate::annot::model::{CensorMode, Color, Handle, Layer, PieceChoice, Tool};
 use crate::annot::shapes::{Entry, entry_named};
 use crate::rect::Rect;
+use crate::snip::model::Mode;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
@@ -70,6 +73,7 @@ pub enum Step {
     Style(Button),
     Background,
     Press((i32, i32)),
+    RightPress((i32, i32)),
     /// The bar's button of the line options.
     LineOptions,
     Line(Choice),
@@ -102,6 +106,11 @@ pub enum Step {
     /// The Nth picture of the buffer, from 1.
     Insert(usize),
     Unkeep(usize),
+    Mode(Mode),
+    /// The toolbar's project button.
+    Projects,
+    /// A project of the list, by its name; empty is "No project".
+    Project(String),
 }
 
 fn move_named(n: &str) -> Option<Move> {
@@ -273,6 +282,14 @@ pub fn parse(text: &str) -> Vec<Step> {
                 ("cancel", _) => Some(Step::Cancel),
                 ("wait", _) => Some(Step::Wait),
                 ("gif", _) => Some(Step::Gif),
+                ("mode", _) => match arg.trim() {
+                    "region" => Some(Step::Mode(Mode::Region)),
+                    "window" => Some(Step::Mode(Mode::Window)),
+                    "screen" => Some(Step::Mode(Mode::Screen)),
+                    _ => None,
+                },
+                ("projects", _) => Some(Step::Projects),
+                ("project", _) => Some(Step::Project(arg.trim().to_string())),
                 ("tool", _) => tool_named(arg.trim()).map(Step::Tool),
                 ("drag", [a, b, c, d]) => Some(Step::Drag { from: (*a, *b), to: (*c, *d), shift: false }),
                 ("drag", [a, b, c, d, e]) => Some(Step::Drag { from: (*a, *b), to: (*c, *d), shift: *e != 0 }),
@@ -322,6 +339,7 @@ pub fn parse(text: &str) -> Vec<Step> {
                 ("style", _) => button_named(arg.trim()).map(Step::Style),
                 ("background", _) => Some(Step::Background),
                 ("press", [x, y]) => Some(Step::Press((*x, *y))),
+                ("right", [x, y]) => Some(Step::RightPress((*x, *y))),
                 ("line_options", _) => Some(Step::LineOptions),
                 ("side" | "place" | "turn", _) => label_choice_named(name, arg.trim()).map(Step::Label),
                 ("text_card", _) => Some(Step::TextCard),
@@ -396,6 +414,11 @@ pub fn run(cx: &mut gpui_kit::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_project_steps_are_read() {
+        assert_eq!(parse("mode=window;mode=nope;right=1,2;projects;project=Web shop, 2;project="), vec![Step::Mode(Mode::Window), Step::RightPress((1, 2)), Step::Projects, Step::Project("Web shop, 2".into()), Step::Project(String::new())]);
+    }
 
     #[test]
     fn the_piece_and_buffer_steps_are_read() {

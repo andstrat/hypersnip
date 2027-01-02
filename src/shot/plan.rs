@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use crate::rect::Rect;
 use crate::snip::clip::Written;
 use crate::snip::geom::Monitor;
+use crate::snip::save::SaveError;
 
 /// The toolbar's height, logical px. Its width is [`toolbar_width`]: what its parts take, with no room left over.
 pub const TOOLBAR_H: f32 = 52.0;
@@ -18,9 +19,16 @@ pub const TOOLBAR_H: f32 = 52.0;
 /// label and its own border of 1 on each side (left out, the bar came out 6 px narrow and the close button was cut at the edge).
 pub const TOOLBAR_FIXED: f32 = 10.0 + 24.0 + 6.0 * 7.0 + 9.0 + 4.0 * 36.0 + 52.0 + 7.0 + (2.0 * 4.0 + 2.0 * 2.0) + 3.0 * (12.0 + 16.0 + 7.0 + 12.0 + 2.0);
 
-/// The toolbar's width for labels that are `labels` logical px wide together (measured in the toolbar's font).
-pub fn toolbar_width(labels: f32) -> f32 {
-    TOOLBAR_FIXED + labels.max(0.0).ceil() + 2.0
+/// The project button, logical px: one width whatever the name, so that the toolbar keeps its size when the project changes.
+pub const PROJECT_BUTTON_W: f32 = 164.0;
+/// What the toolbar has to the right of the project button: 7 at the end, the close, settings, tools and GIF buttons, the length, the
+/// line, and a gap before each of them.
+const AFTER_PROJECT_BUTTON: f32 = 7.0 + 4.0 * 36.0 + 52.0 + 9.0 + 6.0 * 6.0;
+
+/// The toolbar's width for labels that are `labels` logical px wide together (measured in the toolbar's font). `projects`: with the
+/// project button and the line after it.
+pub fn toolbar_width(labels: f32, projects: bool) -> f32 {
+    TOOLBAR_FIXED + labels.max(0.0).ceil() + 2.0 + if projects { PROJECT_BUTTON_W + 9.0 + 2.0 * 6.0 } else { 0.0 }
 }
 /// The gap between the top of the monitor and the toolbar, logical px.
 pub const TOOLBAR_TOP: f32 = 20.0;
@@ -74,6 +82,29 @@ pub fn beside(at: (f32, f32), side: f32, away: f32, window: (f32, f32), avoid: (
 pub fn toolbar_rect(m: &Monitor, width: f32) -> Rect {
     let s = scale_of(m);
     centred(&m.rect, m.rect.top + (TOOLBAR_TOP * s).round() as i32, width, TOOLBAR_H, s)
+}
+
+/// The list of projects, logical px: two lines for each, and "No project" with a rule under it in front. Beyond the greatest height it
+/// scrolls.
+pub const PROJECTS_W: f32 = 440.0;
+pub const PROJECT_ROW_H: f32 = 50.0;
+pub const PROJECTS_PAD: f32 = 5.0;
+pub const PROJECTS_RULE_H: f32 = 9.0;
+const PROJECTS_MAX_H: f32 = 424.0;
+const PROJECTS_GAP: f32 = 8.0;
+
+/// The list of `count` projects: under the toolbar `bar`, its left edge at the project button's. Always whole on the monitor.
+pub fn projects_rect(bar: &Rect, m: &Monitor, count: usize) -> Rect {
+    let s = scale_of(m);
+    let dev = |logical: f32| (logical * s).round() as i32;
+    let gap = dev(PROJECTS_GAP);
+    let top = bar.bottom + gap;
+    let all = 2.0 * PROJECTS_PAD + PROJECTS_RULE_H + PROJECT_ROW_H * (count as f32 + 1.0);
+    let h = dev(all.min(PROJECTS_MAX_H)).min(m.rect.bottom - gap - top).max(0);
+    let w = dev(PROJECTS_W).min(m.rect.width() - 2 * gap).max(0);
+    let button = bar.right - dev(AFTER_PROJECT_BUTTON + PROJECT_BUTTON_W);
+    let left = button.min(m.rect.right - gap - w).max(m.rect.left + gap);
+    Rect::new(left, top, left + w, top + h)
 }
 
 /// The notice: centred above the bottom of the monitor's work area. A work area that is missing or empty falls back to the monitor.
@@ -309,7 +340,7 @@ pub struct Outcome {
     pub size: Option<(u32, u32)>,
     pub copied: Result<Written, String>,
     /// The file the snip was saved to without asking (the setting), or why it was not.
-    pub saved: Option<Result<PathBuf, String>>,
+    pub saved: Option<Result<PathBuf, SaveError>>,
     /// The PNG is kept so that `Save` writes the same bytes without making them again.
     pub has_png: bool,
 }
@@ -511,11 +542,38 @@ mod tests {
     }
 
     #[test]
+    fn the_project_button_adds_its_own_width_and_nothing_else() {
+        assert_eq!(toolbar_width(130.0, true) - toolbar_width(130.0, false), 185.0);
+    }
+
+    #[test]
+    fn the_list_of_projects_stands_under_the_toolbar_whole_on_the_monitor() {
+        let list = |m: &Monitor, n: usize| {
+            let bar = toolbar_rect(m, toolbar_width(130.0, true));
+            let r = projects_rect(&bar, m, n);
+            assert!(r.top > bar.bottom && r.left >= m.rect.left && r.right <= m.rect.right && r.bottom <= m.rect.bottom, "{r:?} on {m:?}");
+            r
+        };
+        let m = mon(0, 0, 1920, 1080, 1.0);
+        let r = list(&m, 2);
+        assert_eq!((r.width(), r.height(), r.top), (440, 169, 80));
+        let bar = toolbar_rect(&m, toolbar_width(130.0, true));
+        assert_eq!(bar.right - r.left, 248 + 164, "at the button's left edge");
+        assert_eq!(list(&m, 40).height(), 424, "the rest is scrolled to");
+        // left of and above the primary monitor, at 150 %
+        let r = list(&mon(-2560, -1440, 0, 0, 1.5), 40);
+        assert_eq!((r.width(), r.height(), r.top), (660, 636, -1440 + 120));
+        // small: lower, then narrower, than it wants to be
+        assert_eq!(list(&mon(0, 0, 1024, 400, 1.0), 40).height(), 400 - 8 - 80);
+        assert_eq!(list(&mon(0, 0, 400, 600, 1.0), 3).width(), 384);
+    }
+
+    #[test]
     fn the_toolbar_is_as_wide_as_its_parts() {
-        assert_eq!(toolbar_width(0.0), TOOLBAR_FIXED + 2.0);
-        assert_eq!(toolbar_width(130.2), TOOLBAR_FIXED + 131.0 + 2.0, "a part pixel is a whole one");
+        assert_eq!(toolbar_width(0.0, false), TOOLBAR_FIXED + 2.0);
+        assert_eq!(toolbar_width(130.2, false), TOOLBAR_FIXED + 131.0 + 2.0, "a part pixel is a whole one");
         // longer labels (another language) widen it by just as much
-        assert_eq!(toolbar_width(200.0) - toolbar_width(130.0), 70.0);
+        assert_eq!(toolbar_width(200.0, false) - toolbar_width(130.0, false), 70.0);
     }
 
     #[test]
@@ -580,7 +638,7 @@ mod tests {
         Outcome {
             size: size.then_some((10, 10)),
             copied: if copied { Ok(Written::All) } else { Err("busy".into()) },
-            saved: saved.map(|ok| if ok { Ok(PathBuf::from("x.png")) } else { Err("disk full".into()) }),
+            saved: saved.map(|ok| if ok { Ok(PathBuf::from("x.png")) } else { Err(SaveError::Failed("disk full".into())) }),
             has_png: png,
         }
     }

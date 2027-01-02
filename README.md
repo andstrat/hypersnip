@@ -25,6 +25,13 @@ are planned. It can already record short GIF clips (described below); longer rec
 
 * Sub folders: Settings can sort saved snips and GIFs into folders inside the save folder by a pattern such as `%y-%mo` or
   `%y\%mon` (date and time, running number, random, computer and user name; an Insert menu lists them). Off by default.
+* Projects: a name and a folder each, added in Settings. Once there is one, the snip's toolbar has a project button: its list has
+  "No project" and every project with its folder, and the one chosen stays active, also after a restart, until you choose
+  another. Saved snips and GIFs then go into its folder instead of the save folder (sub folders are made inside it), and "Save to
+  another folder" starts there. A project does not turn on saving: a snip that is only copied is still only copied. If the
+  project's folder is missing (renamed, or its drive is not connected), hypersnip marks it in the list and in Settings, does not
+  make it again and does not save elsewhere: the snip is copied, and a notice names the project and the folder, whatever "After a
+  snip" says. Removing a project leaves its folder and files alone.
 * Annotate before copying: after a region (or window, or screen) is chosen it stays editable (handles, drag to move) and a bar
   appears beside it: select, arrow, line, rectangle, ellipse, shapes, text, pencil, marker, numbered marker, censor (pixelate / blur / solid),
   spotlight, crop, colour picker, fill; colours, three sizes, undo / redo, copy, save. Keys: X A L R O U T P M N B G E H C I S F pick a tool,
@@ -103,7 +110,8 @@ are planned. It can already record short GIF clips (described below); longer rec
   10, 15 or 30 seconds; a click on it goes to the next, Settings has it too). A small panel beside the region counts the seconds
   and has Stop; it is kept out of the clip. 15 frames a second, the longer side at most 960 px, the pointer drawn in; each frame
   holds only what changed, so a quiet screen makes a small file. The GIF is saved to the snip folder and put on the clipboard as
-  a file (so a chat or a folder takes the animation, not one frame).
+  a file (so a chat or a folder takes the animation, not one frame). A GIF that cannot be saved is kept in `%TEMP%\HyperSnip\gif`
+  (the last 5 recordings are) and put on the clipboard all the same; the panel says so, and Show shows that copy.
 
 Settings live in `%APPDATA%\hypersnip\settings.toml` (`HYPERSNIP_CONFIG_DIR` for a test copy; `HYPERSNIP_MULTI_INSTANCE=1`
 lets a second copy run beside the first). Licence: MIT.

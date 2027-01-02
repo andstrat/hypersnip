@@ -15,6 +15,7 @@ use crate::annot::boxed::{BoxChoice, BoxLook};
 use crate::annot::line::{Choice, Look, LabelChoice};
 use crate::annot::model::{CensorMode, Color, Layer, PieceChoice, STANDARD, Tool};
 use crate::annot::shapes::Entry;
+use crate::settings::Settings;
 use crate::text;
 
 /// What a button of the bar does.
@@ -334,6 +335,7 @@ impl Render for AnnotBarView {
             );
         }
 
+        let save_tip = text::save_tip(cx.try_global::<Settings>().and_then(|s| s.project()));
         let actions = h_flex()
             .gap(px(2.))
             .items_center()
@@ -344,7 +346,7 @@ impl Render for AnnotBarView {
             .child(icon_button("annot-buffer", IconName::Images, text::buffer_tip().into(), buffering, true, &c, BarAction::Buffer, cx))
             .child(sep(&c))
             .child(icon_button("annot-copy", IconName::Copy, text::copy().into(), false, true, &c, BarAction::Copy, cx))
-            .child(icon_button("annot-save", IconName::Save, text::save_tip().into(), false, true, &c, BarAction::Save, cx))
+            .child(icon_button("annot-save", IconName::Save, save_tip.into(), false, true, &c, BarAction::Save, cx))
             .child(icon_button("annot-save-as", IconName::FolderOpen, text::save_as_tip().into(), false, true, &c, BarAction::SaveAs, cx))
             .child(icon_button("annot-pin", IconName::Pin, text::pin().into(), false, true, &c, BarAction::Pin, cx))
             .child(icon_button("annot-ocr", IconName::FileText, text::ocr_tip().into(), false, true, &c, BarAction::Ocr, cx))
